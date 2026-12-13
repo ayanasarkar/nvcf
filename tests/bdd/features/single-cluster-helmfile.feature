@@ -497,7 +497,16 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         """
       Then the command output should contain "bdd-helm-echo"
 
-      And I successfully undeploy the function selected by NVCF CLI
+      And I export the function selected by NVCF CLI to environment variables "BDD_HELM_FUNCTION_ID" and "BDD_HELM_VERSION_ID"
+
+      # Removing the instance stops the utils pod, where the worker runs,
+      # before the chart's pods, so the chart keeps serving the requests the
+      # worker drains. The script runs the undeploy and watches the pods.
+      When I successfully run command:
+        """
+        python3 ${REPO_ROOT}/tests/bdd/scripts/check_helm_removal_order.py --context k3d-ncp-local --function-id ${BDD_HELM_FUNCTION_ID} --timeout 300 -- ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml function delete --deployment-only
+        """
+      Then the command output should contain "removal order: the utils pod stopped before the chart pods"
 
     @function-lifecycle @grpc
     Scenario: Operator creates, deploys, and invokes the gRPC Load Tester Supreme sample function

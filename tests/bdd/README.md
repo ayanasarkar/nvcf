@@ -102,7 +102,12 @@ public task and function chart references. `SAMPLE_HELM_TASK_CHART` and
 `SAMPLE_HELM_FUNCTION_CHART` must declare CPU and memory resources. Their
 `_WITHOUT_RESOURCES` counterparts must omit them. The function charts must
 expose an `entrypoint` Service on port 8000, answer `/health`, and echo the
-request message from `/echo`. The single-cluster LLM field-fidelity scenario
+request message from `/echo`. The Helm function scenario undeploys through
+`scripts/check_helm_removal_order.py`, which fails if a chart pod is asked to
+stop while the instance's `utils` pod still runs. Its order check also runs
+without a cluster:
+`python3 -m unittest discover -s scripts -p 'test_helm_removal_order.py'`.
+The single-cluster LLM field-fidelity scenario
 deploys the in-repo `examples/function-samples/openai-compatible-sample`, which
 supports the `x_load_tester_echo` body control, and reads the forwarded request
 from its reply. It defaults to the released

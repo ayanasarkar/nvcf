@@ -621,6 +621,9 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		" --request-body '{\"message\":\"bdd-vanity-echo\",\"repeats\":1}'"
 	const helmInvokeCommand = "/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml" +
 		" function invoke --request-body '{\"message\":\"bdd-helm-echo\",\"repeats\":1}' --timeout 120 --poll-duration 5"
+	const helmRemovalOrderCommand = "python3 /repo-root-placeholder/tests/bdd/scripts/check_helm_removal_order.py" +
+		" --context k3d-ncp-local --function-id function-1 --timeout 300 --" +
+		" /usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function delete --deployment-only"
 	const invalidHelmFunctionDeployCommand = "/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml" +
 		" function deploy create --backend ncp-local --gpu H100 --instance-type NCP.GPU.H100_1x" +
 		" --regions us-west-1 --min-instances 1 --max-instances 1 --timeout 900"
@@ -671,6 +674,10 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		helmInvokeCommand: {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"rawResponse\":\"bdd-helm-echo\"}\n",
+		},
+		helmRemovalOrderCommand: {
+			ExitCode: 0,
+			Stdout:   "removal order: the utils pod stopped before the chart pods\n",
 		},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list": {
 			ExitCode: 0,
