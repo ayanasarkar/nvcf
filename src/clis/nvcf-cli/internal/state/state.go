@@ -83,6 +83,13 @@ type State struct {
 	EventLedgerAPIKey           string    `json:"eventLedgerApiKey,omitempty"`
 	EventLedgerAPIKeyExpiration time.Time `json:"eventLedgerApiKeyExpiration,omitempty"`
 
+	// ICMS API key for cluster-group listing (issued for the ICMS audience)
+	ICMSAPIKey           string    `json:"icmsApiKey,omitempty"`
+	ICMSAPIKeyExpiration time.Time `json:"icmsApiKeyExpiration,omitempty"`
+	// ICMSAPIKeyID identifies the saved ICMS key, so deleting or revoking that
+	// key also removes it from state.
+	ICMSAPIKeyID string `json:"icmsApiKeyId,omitempty"`
+
 	// Last used endpoints and settings
 	LastBaseURL   string `json:"lastBaseUrl,omitempty"`
 	LastInvokeURL string `json:"lastInvokeUrl,omitempty"`
@@ -94,6 +101,7 @@ type State struct {
 	APIKeyBinding            string `json:"apiKeyBinding,omitempty"`
 	NVCTAPIKeyBinding        string `json:"nvctApiKeyBinding,omitempty"`
 	EventLedgerAPIKeyBinding string `json:"eventLedgerApiKeyBinding,omitempty"`
+	ICMSAPIKeyBinding        string `json:"icmsApiKeyBinding,omitempty"`
 
 	// Self-hosted auth cache: admin token + control-plane fingerprint.
 	// nil when no self-hosted installation has been run, or when the
@@ -250,9 +258,13 @@ func (sm *StateManager) ClearTokens() {
 	sm.state.NVCTAPIKeyExpiration = time.Time{}
 	sm.state.EventLedgerAPIKey = ""
 	sm.state.EventLedgerAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKey = ""
+	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
 	sm.state.APIKeyBinding = ""
 	sm.state.NVCTAPIKeyBinding = ""
 	sm.state.EventLedgerAPIKeyBinding = ""
+	sm.state.ICMSAPIKeyBinding = ""
 }
 
 // SetConfig updates configuration settings
@@ -271,7 +283,7 @@ func (sm *StateManager) SetEndpoints(baseURL, invokeURL, account string) {
 
 // SetAPIKeyBindings records the route each saved API key was generated for.
 // An empty value leaves that key's binding unchanged.
-func (sm *StateManager) SetAPIKeyBindings(function, task, eventLedger string) {
+func (sm *StateManager) SetAPIKeyBindings(function, task, eventLedger, icms string) {
 	if function != "" {
 		sm.state.APIKeyBinding = function
 	}
@@ -280,6 +292,9 @@ func (sm *StateManager) SetAPIKeyBindings(function, task, eventLedger string) {
 	}
 	if eventLedger != "" {
 		sm.state.EventLedgerAPIKeyBinding = eventLedger
+	}
+	if icms != "" {
+		sm.state.ICMSAPIKeyBinding = icms
 	}
 }
 
@@ -358,6 +373,22 @@ func (sm *StateManager) ClearEventLedgerAPIKey() {
 	sm.state.EventLedgerAPIKey = ""
 	sm.state.EventLedgerAPIKeyExpiration = time.Time{}
 	sm.state.EventLedgerAPIKeyBinding = ""
+}
+
+// SetICMSAPIKey stores an ICMS API key, its ID and its expiration. The ID may
+// be empty when the issuing service did not return one.
+func (sm *StateManager) SetICMSAPIKey(key, keyID string, expiration time.Time) {
+	sm.state.ICMSAPIKey = key
+	sm.state.ICMSAPIKeyID = keyID
+	sm.state.ICMSAPIKeyExpiration = expiration
+}
+
+// ClearICMSAPIKey removes the stored ICMS API key.
+func (sm *StateManager) ClearICMSAPIKey() {
+	sm.state.ICMSAPIKey = ""
+	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
+	sm.state.ICMSAPIKeyBinding = ""
 }
 
 // PrintStatus prints the current state in a human-readable format

@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // RegisterClusterRequest represents the request to register a cluster with ICMS
@@ -56,7 +57,7 @@ type UpdateClusterJWKSRequest struct {
 
 const (
 	errFailedToSendRequest = "failed to send request: %w"
-	errICMSAPI              = "ICMS API error %d: %s"
+	errICMSAPI             = "ICMS API error %d: %s"
 )
 
 // RegisterCluster registers a new cluster with ICMS
@@ -126,8 +127,7 @@ type ICMSCluster struct {
 }
 
 // ListClusters lists clusters for an account via the ICMS endpoint
-// GET /v1/accounts/{ncaId}/clusters. This uses cluster-management auth,
-// unlike the NVCF API's ListClusterGroups which requires NVCF API auth.
+// GET /v1/accounts/{ncaId}/clusters. This uses cluster-management auth.
 func (c *Client) ListClusters(ctx context.Context, sisURL, ncaID string) ([]ICMSCluster, error) {
 	endpoint := fmt.Sprintf("/v1/accounts/%s/clusters", url.PathEscape(ncaID))
 
@@ -178,7 +178,111 @@ func (c *Client) DeleteCluster(ctx context.Context, sisURL, ncaID, clusterID str
 	return nil
 }
 
+// ListClusterGroups lists the account's cluster groups and their GPUs via the
+// ICMS endpoint GET /v1/si/accounts/{ncaId}/clusterGroups. bearer is sent as
+// the credential: an API key issued for the ICMS audience, or an admin token,
+// each with the cluster_listing scope. It is set on the request so the
+// client's own token selection cannot replace it with a function API key,
+// which ICMS rejects.
+func (c *Client) ListClusterGroups(ctx context.Context, sisURL, ncaID, bearer string) (*ClusterGroupsResponse, error) {
+	endpoint := fmt.Sprintf("/v1/si/accounts/%s/clusterGroups", url.PathEscape(ncaID))
+
+	req, err := c.newICMSRequest(ctx, http.MethodGet, sisURL, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+
+	resp, err := c.icmsHTTPClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf(errFailedToSendRequest, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf(errICMSAPI, resp.StatusCode, string(body))
+	}
+
+	var result ClusterGroupsResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to decode response: %w (body: %s)", err, string(body))
+	}
+
+	return &result, nil
+}
+
 func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Response, error) {
+	req, err := c.newICMSRequest(ctx, method, sisURL, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	return c.icmsHTTPClient().Do(req)
+}
+
+// maxICMSRedirects matches the net/http default redirect limit.
+const maxICMSRedirects = 10
+
+// icmsHTTPClient returns the client for ICMS requests. It follows a redirect
+// only within the configured ICMS origin. Go drops the Authorization header on
+// a redirect to another host, and the NVCF transports would then fill it with
+// an NVCF credential that the redirect target must not receive.
+func (c *Client) icmsHTTPClient() *http.Client {
+	icmsClient := *c.httpClient
+	icmsClient.CheckRedirect = checkICMSRedirect
+	return &icmsClient
+}
+
+func checkICMSRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxICMSRedirects {
+		return fmt.Errorf("stopped after %d ICMS redirects", maxICMSRedirects)
+	}
+	if !icmsRedirectAllowed(via[0].URL, req.URL) {
+		return fmt.Errorf("refusing ICMS redirect to %s://%s: only the configured ICMS origin %s://%s is allowed",
+			req.URL.Scheme, req.URL.Host, via[0].URL.Scheme, via[0].URL.Host)
+	}
+	// Once a redirect reaches HTTPS, a later one may not return to HTTP, even
+	// on the configured origin.
+	if previous := via[len(via)-1].URL; strings.EqualFold(previous.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing ICMS redirect from %s://%s to %s://%s: an ICMS redirect may not leave HTTPS",
+			previous.Scheme, previous.Host, req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+}
+
+// icmsRedirectAllowed reports whether a redirect from the configured ICMS URL
+// stays within its origin: the same scheme, host and port. The one exception
+// is an upgrade from HTTP to HTTPS on the same host and the default ports.
+func icmsRedirectAllowed(from, to *url.URL) bool {
+	if !strings.EqualFold(from.Hostname(), to.Hostname()) {
+		return false
+	}
+	fromScheme, toScheme := strings.ToLower(from.Scheme), strings.ToLower(to.Scheme)
+	if fromScheme == toScheme {
+		return urlPort(from) == urlPort(to)
+	}
+	return fromScheme == "http" && toScheme == "https" && urlPort(from) == "80" && urlPort(to) == "443"
+}
+
+// urlPort returns the URL's port, or the default port for its scheme.
+func urlPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
+}
+
+func (c *Client) newICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Request, error) {
 	var reqBody io.Reader
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
@@ -211,5 +315,5 @@ func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint s
 		req.Host = c.config.ICMSHost
 	}
 
-	return c.httpClient.Do(req)
+	return req, nil
 }

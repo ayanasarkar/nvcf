@@ -119,23 +119,28 @@ func runInit(cmd *cobra.Command, args []string) error {
 	keepFunctionKey := keepKey(prev.APIKey, prev.APIKeyBinding, functionKeyBinding(config))
 	keepTaskKey := keepKey(prev.NVCTAPIKey, prev.NVCTAPIKeyBinding, taskKeyBinding(config))
 	keepEventLedgerKey := keepKey(prev.EventLedgerAPIKey, prev.EventLedgerAPIKeyBinding, eventLedgerKeyBinding(config))
+	keepICMSKey := keepKey(prev.ICMSAPIKey, prev.ICMSAPIKeyBinding, icmsKeyBinding(config))
 	sm.ClearFunction()
 	sm.ClearTokens()
 
 	// Save the new token
 	if keepFunctionKey {
 		sm.SetTokens(token, prev.APIKey, expiration, prev.APIKeyExpiration)
-		sm.SetAPIKeyBindings(prev.APIKeyBinding, "", "")
+		sm.SetAPIKeyBindings(prev.APIKeyBinding, "", "", "")
 	} else {
 		sm.SetTokens(token, "", expiration, time.Time{})
 	}
 	if keepTaskKey {
 		sm.SetNVCTAPIKey(prev.NVCTAPIKey, prev.NVCTAPIKeyExpiration)
-		sm.SetAPIKeyBindings("", prev.NVCTAPIKeyBinding, "")
+		sm.SetAPIKeyBindings("", prev.NVCTAPIKeyBinding, "", "")
 	}
 	if keepEventLedgerKey {
 		sm.SetEventLedgerAPIKey(prev.EventLedgerAPIKey, prev.EventLedgerAPIKeyExpiration)
-		sm.SetAPIKeyBindings("", "", prev.EventLedgerAPIKeyBinding)
+		sm.SetAPIKeyBindings("", "", prev.EventLedgerAPIKeyBinding, "")
+	}
+	if keepICMSKey {
+		sm.SetICMSAPIKey(prev.ICMSAPIKey, prev.ICMSAPIKeyID, prev.ICMSAPIKeyExpiration)
+		sm.SetAPIKeyBindings("", "", "", prev.ICMSAPIKeyBinding)
 	}
 	sm.SetConfig("", "", false) // No cluster mode needed anymore
 

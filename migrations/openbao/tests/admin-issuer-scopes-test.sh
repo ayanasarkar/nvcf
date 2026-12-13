@@ -61,13 +61,19 @@ for scope in \
   deploy_function \
   update_function \
   delete_function \
-  list_cluster_groups; do
+  cluster_listing; do
   grep -q "\"$scope\"" "$work_dir/role.json" ||
     fail "the admin-issuer-proxy role is missing scope $scope"
 done
 
+# list_cluster_groups served only the deprecated NVCF API cluster-group
+# endpoint. nvcf-cli lists cluster groups from ICMS with cluster_listing.
+if grep -q '"list_cluster_groups"' "$work_dir/role.json"; then
+  fail "the admin-issuer-proxy role still grants the deprecated list_cluster_groups scope"
+fi
+
 # Upgrade: the migration job re-runs every script on each Helm upgrade. Seed the
-# role an earlier release wrote, without list_cluster_groups, then run twice.
+# role an earlier release wrote, without cluster_listing, then run twice.
 # The migration must rewrite the role each time rather than skip an existing one.
 cat >"$role_state" <<'OLD_ROLE'
 {"claims": {"scopes": ["register_function", "list_functions", "cluster-management"]}}
@@ -78,8 +84,8 @@ for run in 1 2; do
   grep -q '^write services/nvcf-api/jwt/roles/admin-issuer-proxy -$' "$BAO_CALLS" ||
     fail "upgrade run $run did not rewrite the existing admin-issuer-proxy role"
 done
-test "$(grep -c '"list_cluster_groups"' "$role_state")" -eq 1 ||
-  fail "after upgrade runs the role does not hold list_cluster_groups exactly once:
+test "$(grep -c '"cluster_listing"' "$role_state")" -eq 1 ||
+  fail "after upgrade runs the role does not hold cluster_listing exactly once:
 $(cat "$role_state")"
 
 echo "admin-issuer-scopes: all checks passed"

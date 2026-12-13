@@ -113,7 +113,7 @@ func TestDefaultStateCredentialsRespectExpiryAndRevocation(t *testing.T) {
 	SetNVCTAPIKey("fixture-task-key", expires)
 	SetEventLedgerAPIKey("fixture-event-key", expires)
 	require.True(t, HasNVCTAPIKey())
-	DefaultStateManager.SetAPIKeyBindings("function-route", "task-route", "event-route")
+	DefaultStateManager.SetAPIKeyBindings("function-route", "task-route", "event-route", "icms-route")
 	require.NoError(t, Save())
 	want := *GetState()
 	want.LastModified = want.LastModified.UTC()
@@ -375,12 +375,37 @@ func TestEventLedgerAPIKey_SetAndClearTokens(t *testing.T) {
 	assert.True(t, sm.GetState().EventLedgerAPIKeyExpiration.IsZero())
 }
 
+func TestICMSAPIKey_SetAndClear(t *testing.T) {
+	sm := newTestStateManager(t)
+	exp := time.Now().Add(24 * time.Hour).UTC().Round(time.Second)
+
+	sm.SetICMSAPIKey("nvapi-icms-key", "icms-key-id", exp)
+	sm.SetAPIKeyBindings("", "", "", "icms-binding")
+	assert.Equal(t, "nvapi-icms-key", sm.GetState().ICMSAPIKey)
+	assert.Equal(t, "icms-key-id", sm.GetState().ICMSAPIKeyID)
+	assert.True(t, exp.Equal(sm.GetState().ICMSAPIKeyExpiration))
+	assert.Equal(t, "icms-binding", sm.GetState().ICMSAPIKeyBinding)
+
+	sm.ClearICMSAPIKey()
+	assert.Empty(t, sm.GetState().ICMSAPIKey)
+	assert.Empty(t, sm.GetState().ICMSAPIKeyID)
+	assert.True(t, sm.GetState().ICMSAPIKeyExpiration.IsZero())
+	assert.Empty(t, sm.GetState().ICMSAPIKeyBinding)
+
+	sm.SetICMSAPIKey("nvapi-icms-key", "icms-key-id", exp)
+	sm.SetAPIKeyBindings("", "", "", "icms-binding")
+	sm.ClearTokens()
+	assert.Empty(t, sm.GetState().ICMSAPIKey)
+	assert.Empty(t, sm.GetState().ICMSAPIKeyID)
+	assert.Empty(t, sm.GetState().ICMSAPIKeyBinding)
+}
+
 // Load must replace fields that the file no longer has, such as a key another
 // command cleared, and must update the State that callers already hold.
 func TestLoad_ReplacesContentsInPlace(t *testing.T) {
 	sm := newTestStateManager(t)
 	sm.SetTokens("admin", "function-key", time.Time{}, time.Time{})
-	sm.SetAPIKeyBindings("function-binding", "", "")
+	sm.SetAPIKeyBindings("function-binding", "", "", "")
 	held := sm.GetState()
 
 	other := &StateManager{statePath: sm.statePath, state: &State{}}

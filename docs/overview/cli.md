@@ -437,6 +437,8 @@ Refresh your token while preserving function context:
 `api-key generate` mints a function key (`NVCF_API_KEY`), a task key
 (`NVCF_NVCT_API_KEY`), and an Event Ledger read key (`EVENT_LEDGER_API_KEY`,
 scope `fnds:getEvents`) in a single command. Use `--for` to generate only one.
+An ICMS key (`NVCF_ICMS_API_KEY`, scope `cluster_listing`) for `cluster list`
+is generated only with `--for icms`.
 
 ```bash
 # Generate all keys with defaults (24h expiration)
@@ -450,6 +452,9 @@ scope `fnds:getEvents`) in a single command. Use `--for` to generate only one.
 
 # Generate only the Event Ledger read key
 ./nvcf-cli api-key generate --for event-ledger
+
+# Generate an ICMS key for cluster list
+./nvcf-cli api-key generate --for icms
 
 # Custom expiration and description
 ./nvcf-cli api-key generate --expires-in 48h --description "Production key"
@@ -618,14 +623,26 @@ List the self-hosted cluster registrations stored in ICMS with the admin token:
 
 The NCA ID defaults to `nvcf-default`; use `--nca-id <nca-id>` to override it.
 Use `--json` for machine-readable output. `cluster list-registered` is distinct
-from `cluster list`, which lists NVCF cluster groups and their GPUs. `cluster list`
-accepts the admin token from `init` or an API key generated with the
-`list_cluster_groups` scope:
+from `cluster list`, which lists the account's cluster groups and their GPUs
+from ICMS. `cluster list` uses an ICMS API key when one is saved or set in
+`NVCF_ICMS_API_KEY`, and otherwise the admin token from `init`. It never sends
+a function API key, which ICMS rejects. It accepts the same `--nca-id` and
+`--icms-url` flags:
 
 ```bash
-./nvcf-cli api-key generate --for function --scopes list_cluster_groups
+# With the admin token
+./nvcf-cli init
+./nvcf-cli cluster list
+
+# With an ICMS API key
+./nvcf-cli api-key generate --for icms
 ./nvcf-cli cluster list
 ```
+
+ICMS accepts an API key only on stacks that support ICMS API keys; see
+[ICMS API keys](../self-managed/icms-api-keys.md). Deleting or revoking the
+saved ICMS key with `api-key delete` or `api-key revoke` also removes it from
+local state, so `cluster list` falls back to the admin token.
 
 ### General Commands
 
@@ -641,9 +658,9 @@ accepts the admin token from `init` or an API key generated with the
 
 | Command | Description |
 | --- | --- |
-| `api-key generate` | Generate function, task and Event Ledger API keys (all three by default; use `--for function`, `--for task` or `--for event-ledger` for one) |
+| `api-key generate` | Generate function, task and Event Ledger API keys (all three by default; use `--for function`, `--for task` or `--for event-ledger` for one). `--for icms` generates the ICMS key for `cluster list` |
 | `api-key list` | List all API keys |
-| `api-key show` | Show the saved function, task and Event Ledger keys from state |
+| `api-key show` | Show the saved function, task, Event Ledger and ICMS keys from state |
 | `api-key delete` | Delete a specific API key (supports `--force`) |
 | `api-key revoke` | Revoke an API key (same as delete, supports `--force`) |
 | `api-key clear` | Clear the saved function, task and Event Ledger keys from state (supports `--force`) |

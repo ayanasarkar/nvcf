@@ -184,7 +184,7 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
     # scoped API key from CLI state so later scenarios start from the admin
     # token. A repeated init keeps saved keys, so it cannot do this.
     @cluster-groups
-    Scenario: Operator lists cluster groups with the admin token and with a scoped API key
+    Scenario: Operator lists cluster groups from ICMS with the admin token and with an ICMS API key
       Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
 
       When I successfully initialize the NVCF CLI
@@ -194,22 +194,27 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         """
         ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml api-key clear --force
         """
+      # --debug names the credential cluster list sent, so each listing proves
+      # its credential path. The admin token stays in state for the second
+      # listing, so without this check a CLI that ignored the ICMS key would
+      # still pass.
       When I run command:
         """
-        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list --debug
         """
       Then the command exit code should be 0
+      And the command output should contain "using the admin token"
       And the command output should contain "Found"
 
-      When I successfully generate a function API key with CLI options:
-        | option        | value               |
-        | --description | bdd-cluster-groups  |
-        | --scopes      | list_cluster_groups |
+      When I successfully generate an ICMS API key with CLI options:
+        | option        | value              |
+        | --description | bdd-cluster-groups |
       When I run command:
         """
-        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list --debug
         """
       Then the command exit code should be 0
+      And the command output should contain "using the ICMS API key"
       And the command output should contain "Found"
 
       When I successfully run command:
@@ -228,13 +233,13 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
       When I successfully generate a function API key with CLI options:
         | option        | value                    |
         | --description | bdd-init-keeps-api-keys  |
-        | --scopes      | list_cluster_groups      |
+        | --scopes      | list_functions           |
 
       When I successfully initialize the NVCF CLI
       # The header step fails when init dropped the saved key, and the request
       # proves the key still works. The key never reaches argv or logs.
       Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
-      When I send a "GET" request to "http://api.localhost:8080/v2/nvcf/clusterGroups"
+      When I send a "GET" request to "http://api.localhost:8080/v2/nvcf/functions"
       Then the HTTP status should be 200
 
       When I successfully run command:

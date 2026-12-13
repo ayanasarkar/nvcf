@@ -30,6 +30,7 @@ Full subcommand list. Always pair with [flags.md](flags.md) for global flags and
 |---|---|---|
 | `cluster register --name=X --nca-id=Y [--region=Z] [--ignore-existing]` | Register a JWKS+OIDC with ICMS | Used by `up` Phase 5 internally; standalone for manual registration |
 | `cluster list-registered --nca-id=Y [--icms-url=URL]` | List self-hosted cluster registrations from ICMS | Uses the admin token; `--json` for machine-readable output |
+| `cluster list [--nca-id=Y] [--icms-url=URL]` | List cluster groups and their GPUs from ICMS | Uses a saved ICMS key (`api-key generate --for icms`), else the admin token; never the function key. Both need `cluster_listing`. `--json` supported |
 | `cluster rotate --cluster-id=ID` | Re-fetch JWKS from K8s and PUT to ICMS | After K8s API server signing key rotation |
 | `cluster delete --cluster-id=ID` | Remove ICMS row | **DESTRUCTIVE: confirm with user** |
 
@@ -94,11 +95,11 @@ Attach an endpoint with `--logs-telemetry-id`, `--metrics-telemetry-id`, or `--t
 |---|---|---|
 | `init` | Mint admin token from API Keys via public api gateway | Idempotent; writes `~/.nvcf-cli.state`; clears saved function state; keeps each saved API key whose account, URL, and Host override are unchanged since `api-key generate`, and drops the others. Keys saved by a release that did not record these values are dropped once; run `api-key generate` again |
 | `status` | Show CLI state (token, last endpoints, function context) | Distinct from `self-hosted status` |
-| `api-key generate [--for function\|task\|event-ledger] [--description=…] [--expires-in=…]` | Mint API keys | Default (no `--for`): generates a function key, a task key and an Event Ledger key; `--for function`, `--for task` or `--for event-ledger` generates one only; `--scopes` requires `--for` |
+| `api-key generate [--for function\|task\|event-ledger\|icms] [--description=…] [--expires-in=…]` | Mint API keys | Default (no `--for`): generates a function key, a task key and an Event Ledger key; `--for function`, `--for task` or `--for event-ledger` generates one only; `--for icms` generates the ICMS key for `cluster list` (scope `cluster_listing`); `--scopes` requires `--for` |
 | `api-key generate --validate` | Mint and immediately validate each generated key | Validates each key against its correct audience (NVCF for function keys, NVCT for task keys) |
 | `api-key list` | List API keys for current owner | Lists NVCF-scoped keys only |
 | `api-key delete KEY-ID` / `api-key revoke KEY-ID` | Remove an API key | **Confirm with user** |
-| `api-key show` | Show the saved function, task and Event Ledger keys from state | |
+| `api-key show` | Show the saved function, task, Event Ledger and ICMS keys from state | |
 
 ## Event Ledger
 

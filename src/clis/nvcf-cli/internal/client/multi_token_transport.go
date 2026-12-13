@@ -32,7 +32,7 @@ const (
 // multiTokenTransport is an HTTP transport that uses different tokens for different operations
 // Based on NVCF service analysis:
 // - NVCF_TOKEN: Operations requiring standard scopes (create, deploy, delete, update functions, manage registry credentials)
-// - NVCF_API_KEY: User operations requiring regular scopes (list, invoke, cluster groups)
+// - NVCF_API_KEY: User operations requiring regular scopes (list, invoke)
 type multiTokenTransport struct {
 	apiKey        string // User operations: list, invoke (NVCF_API_KEY)
 	functionToken string // Function operations: create, deploy, delete, update (NVCF_TOKEN)
@@ -47,6 +47,12 @@ func (m *multiTokenTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		req.Header = make(http.Header)
 	}
 
+	// A caller that sets the credential itself, such as ICMS cluster-group
+	// listing, keeps it: this transport's selection is NVCF API specific.
+	if req.Header.Get("Authorization") != "" {
+		return m.base.RoundTrip(req)
+	}
+
 	// Determine which token to use based on NVCF service scope requirements:
 	// FUNCTION OPERATIONS (standard scopes) → NVCF_TOKEN or NVCF_API_KEY:
 	//   - register_function (create functions)
@@ -55,7 +61,7 @@ func (m *multiTokenTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	//   - update_function (update functions)
 	//   - manage_registry_credentials (manage registry credentials)
 	// USER OPERATIONS (regular scopes) → NVCF_API_KEY:
-	//   - list_functions, list_cluster_groups, invoke_function, etc.
+	//   - list_functions, invoke_function, etc.
 	var token string
 	var expectedScope string
 	clusterManagementOperation := m.isClusterManagementOperation(req)
@@ -198,9 +204,6 @@ func (m *multiTokenTransport) getExpectedUserScope(req *http.Request) string {
 }
 
 func functionUserScope(method, path string) (string, bool) {
-	if strings.Contains(path, "/clusterGroups") {
-		return "list_cluster_groups", true
-	}
 	if method == "POST" && strings.Contains(path, "/v2/nvcf/functions") {
 		return "register_function", true
 	}

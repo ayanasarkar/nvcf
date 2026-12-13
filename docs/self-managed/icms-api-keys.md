@@ -13,7 +13,19 @@ ICMS API-key feature flag. The stack orders API Keys before ICMS.
 
 ## Issue an ICMS key
 
-An operator with permission to create API keys can call the API Keys service.
+With `nvcf-cli`, generate a key for the ICMS audience with the
+`cluster_listing` scope. The CLI saves it and uses it for `cluster list`:
+
+```bash
+nvcf-cli api-key generate --for icms
+nvcf-cli cluster list
+```
+
+Pass `--scopes` with `--for icms` for other ICMS scopes. Set
+`api_keys_icms_service_id` if the ICMS audience is not `icms-api`.
+
+An operator with permission to create API keys can also call the API Keys
+service directly.
 Authenticate as for other self-managed API Keys operations and supply the
 same issuer and owner headers used for the key's issuing service. For a key
 issued by ICMS, set `Key-Issuer-Id` to `icms-api` and include that audience in

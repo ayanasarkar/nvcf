@@ -224,7 +224,12 @@ func TestCommandsRejectMissingAuthenticationBeforeOtherInputs(t *testing.T) {
 				viper.Set(key, "")
 				t.Setenv("NVCF_"+strings.ToUpper(key), "")
 			}
-			require.ErrorContains(t, run(&cobra.Command{}, []string{"fixture"}), "missing authentication credentials")
+			want := "missing authentication credentials"
+			if name == "cluster groups" {
+				// cluster list also accepts an ICMS API key, so its error names both credentials.
+				want = "no credential for ICMS cluster listing"
+			}
+			require.ErrorContains(t, run(&cobra.Command{}, []string{"fixture"}), want)
 		})
 	}
 }

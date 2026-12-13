@@ -431,6 +431,34 @@ func TestEventLedgerAPIKeyGenerationSuppressesSecretBearingStdout(t *testing.T) 
 	}
 }
 
+func TestICMSAPIKeyGenerationSuppressesSecretBearingStdout(t *testing.T) {
+	sc, fake := newScenarioContext(t)
+	t.Setenv("NVCF_CLI", "nvcf-cli")
+	sc.NVCFCLIConfig = "config.yaml"
+	fake.result = harness.Result{ExitCode: 0}
+	options := docTable(t, [][]string{
+		{"option", "value"},
+		{"--description", "bdd icms key"},
+	})
+
+	if err := sc.iSuccessfullyGenerateICMSAPIKey(context.Background(), options); err != nil {
+		t.Fatalf("generate ICMS API key: %v", err)
+	}
+	if len(fake.runs) != 1 {
+		t.Fatalf("runs = %+v, want one command", fake.runs)
+	}
+	command := fake.runs[0].command
+	for _, expected := range []string{
+		`exec "$@" >/dev/null`,
+		"api-key generate --for icms",
+		"--description 'bdd icms key'",
+	} {
+		if !strings.Contains(command, expected) {
+			t.Fatalf("command = %q, want %q", command, expected)
+		}
+	}
+}
+
 func TestNVCFCLIModelInvocationRetriesNoEligibleCandidates(t *testing.T) {
 	previousInterval := modelInvocationRetryInterval
 	modelInvocationRetryInterval = time.Nanosecond
