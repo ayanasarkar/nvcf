@@ -31,15 +31,9 @@ import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_STATE_KEY;
 import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_SUMMARY_KEY;
 import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_TYPE_KEY;
 
-import com.datastax.oss.driver.api.core.AllNodesFailedException;
-import com.datastax.oss.driver.api.core.servererrors.CASWriteUnknownException;
-import com.datastax.oss.driver.api.core.servererrors.DefaultWriteType;
-import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
 import com.nvidia.icms.errors.IcmsBadRequestException;
-import com.nvidia.icms.errors.IcmsConflictException;
-import com.nvidia.icms.errors.IcmsInternalServerException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.inbound.rest.model.ClientRequestDataModel;
 import com.nvidia.icms.inbound.rest.model.CloudProvider;
@@ -483,7 +477,7 @@ public class InternalInstanceService {
                     updateRequest, cloudProvider, clusterName);
         }
 
-        // Claim before changing request status or emitting acceptance events.
+        // Persist the batch before changing request status or emitting acceptance events.
         insertMessageBatchId(updateRequest, instanceRequestEntity, clientId, cloudProvider);
 
         repairRequestAfterMessageBatchClaim(updateRequest, instanceRequestEntity,
@@ -501,7 +495,7 @@ public class InternalInstanceService {
             GenericMetric genericMetric,
             CloudProvider cloudProvider,
             @Nullable String clusterName) {
-        // A claim can survive a failed parent write. Check the stored state atomically and
+        // A batch upsert can survive a failed parent write. Check the stored state atomically and
         // update only the acknowledgment fields, so a stale snapshot cannot reopen a request.
         if (instanceRequestEntity.getState() == SpotInstanceRequestState.OPEN
                 && Objects.equals(instanceRequestEntity.getStatusCode(),
@@ -723,78 +717,13 @@ public class InternalInstanceService {
                     .capacityType(updateRequest.getCapacityType())
                     .build();
 
-            claimMessageBatch(entity, instanceRequestEntity, updateRequest, cloudProvider);
+            sqsMessageRepository.update(entity);
         } catch (Exception exception) {
             logError(instanceRequestEntity.getRequestId(), clientId, updateRequest,
                     String.format("Error occurred while inserting SQS message entry in DB %s",
                             exception.getMessage()));
             throw exception;
         }
-    }
-
-    private void claimMessageBatch(
-            SqsMessageEntity entity,
-            InstanceRequestV2Entity instanceRequestEntity,
-            SpotInstanceRequestStatusUpdateRequest updateRequest,
-            CloudProvider cloudProvider) {
-        Optional<SqsMessageEntity> claimedBatch;
-        try {
-            // Copies sent to multiple queues share a logical batch ID. The conditional insert
-            // chooses one zone even when separate ICMS pods read the batch before it is claimed.
-            sqsMessageRepository.insert(entity);
-            return;
-        } catch (IcmsConflictException conflict) {
-            claimedBatch = sqsMessageRepository.findByRequestIdAndMessageBatchId(
-                    entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
-        } catch (IcmsInternalServerException failure) {
-            if (!hasUncertainCasResult(failure)) {
-                throw failure;
-            }
-            try {
-                // A serial read settles pending conditional writes before resolving ownership.
-                claimedBatch = sqsMessageRepository.findClaimByRequestIdAndMessageBatchId(
-                        entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
-            } catch (RuntimeException recoveryFailure) {
-                failure.addSuppressed(recoveryFailure);
-                throw failure;
-            }
-            if (claimedBatch.isEmpty()) {
-                // No proven owner: let the caller retry instead of abandoning an unclaimed batch.
-                throw failure;
-            }
-            log.warn("Resolved uncertain SQS batch claim, requestId {} messageBatchId {} "
-                            + "clusterId {} ownerClusterId {} ncaId {} functionId {}",
-                    entity.getKey().getRequestId(), entity.getKey().getMessageBatchId(),
-                    entity.getZone(), claimedBatch.get().getZone(),
-                    instanceRequestEntity.getNcaId(), instanceRequestEntity.getFunctionId());
-        }
-        if (claimedBatch.isPresent()
-                && Objects.equals(claimedBatch.get().getZone(), entity.getZone())) {
-            return;
-        }
-
-        String errorMessage = String.format(MSG_ALREADY_ACK,
-                entity.getKey().getMessageBatchId(), entity.getZone());
-        sendPreConditionFailedTelemetryEvent(instanceRequestEntity, entity.getZone(),
-                updateRequest, errorMessage, cloudProvider, null);
-        throw new PreConditionFailedException(errorMessage);
-    }
-
-    private static boolean hasUncertainCasResult(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof CASWriteUnknownException
-                    || cause instanceof WriteTimeoutException timeout
-                    && timeout.getWriteType() == DefaultWriteType.CAS) {
-                return true;
-            }
-            if (cause instanceof AllNodesFailedException allNodesFailed
-                    && allNodesFailed.getAllErrors().values().stream()
-                            .flatMap(List::stream)
-                            .anyMatch(InternalInstanceService::hasUncertainCasResult)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void sendPreConditionFailedTelemetryEvent(

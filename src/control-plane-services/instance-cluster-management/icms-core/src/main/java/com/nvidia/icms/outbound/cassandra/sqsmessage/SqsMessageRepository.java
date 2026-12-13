@@ -85,22 +85,6 @@ public class SqsMessageRepository {
         }
     }
 
-    /** Resolves an uncertain conditional-write outcome before returning the batch owner. */
-    @Observed
-    public Optional<SqsMessageEntity> findClaimByRequestIdAndMessageBatchId(
-            String requestId, String messageBatchId) {
-        try {
-            return sqsMessageRepo.findClaimByKeyRequestIdAndKeyMessageBatchId(
-                    requestId, messageBatchId);
-        } catch (Exception exception) {
-            log.error("Failed to resolve SQS batch claim, requestId {}, messageBatchId {}",
-                    requestId, messageBatchId, exception);
-            throw new IcmsInternalServerException(
-                    String.format("Failed to fetch sqsMessageEntity, error: %s",
-                            exception.getMessage()), exception);
-        }
-    }
-
     @Observed
     public List<SqsMessageEntity> findByRequestId(String requestId) {
         try {

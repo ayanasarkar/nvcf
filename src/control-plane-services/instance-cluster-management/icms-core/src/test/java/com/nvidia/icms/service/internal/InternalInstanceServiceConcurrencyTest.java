@@ -37,14 +37,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.datastax.oss.driver.api.core.AllNodesFailedException;
-import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
-import com.datastax.oss.driver.api.core.metadata.Node;
-import com.datastax.oss.driver.api.core.servererrors.CASWriteUnknownException;
-import com.datastax.oss.driver.api.core.servererrors.DefaultWriteType;
-import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
-import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.errors.PreConditionFailedException;
@@ -78,15 +71,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.data.cassandra.CassandraUncategorizedException;
 
 class InternalInstanceServiceConcurrencyTest {
 
@@ -98,6 +90,8 @@ class InternalInstanceServiceConcurrencyTest {
     private final TelemetryEventClient telemetryEventClient = mock(TelemetryEventClient.class);
     private final AppAuditService auditService = mock(AppAuditService.class);
     private final Map<String, SqsMessageEntity> claimedBatches = new ConcurrentHashMap<>();
+    private final InternalInstanceServiceHelper placementHelper =
+            mock(InternalInstanceServiceHelper.class);
     private InternalInstanceService firstService;
     private InternalInstanceService secondService;
 
@@ -106,7 +100,6 @@ class InternalInstanceServiceConcurrencyTest {
         var configuration = mock(IcmsConfigurationProperties.class);
         when(configuration.getRequestCancelDurationInMin()).thenReturn(30);
         when(configuration.isRequestStateTransitionToActiveEnabled()).thenReturn(true);
-        var placementHelper = mock(InternalInstanceServiceHelper.class);
         when(placementHelper.validateInstancePlacement(any(), anyString(), eq(DUMMY_REQUEST_ID)))
                 .thenAnswer(invocation -> getDummyInstancePlacementValidationResponse(
                         invocation.getArgument(0), CloudProvider.GFN, ResourceProvider.GFN));
@@ -118,33 +111,39 @@ class InternalInstanceServiceConcurrencyTest {
         when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
                 Optional.of(requestEntity(PENDING_FULFILLMENT, true)));
         when(requestRepository.updateStatusIfPendingEvaluation(any())).thenReturn(true);
+        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
+                .thenAnswer(invocation -> List.copyOf(claimedBatches.values()));
         when(messageRepository.findByRequestIdAndMessageBatchId(eq(DUMMY_REQUEST_ID), anyString()))
                 .thenAnswer(invocation -> Optional.ofNullable(
                         claimedBatches.get(invocation.getArgument(1))));
         doAnswer(invocation -> {
             SqsMessageEntity entity = invocation.getArgument(0);
-            if (claimedBatches.putIfAbsent(entity.getKey().getMessageBatchId(), entity) != null) {
-                throw new IcmsConflictException("Batch already claimed");
-            }
+            claimedBatches.put(entity.getKey().getMessageBatchId(), entity.toBuilder().build());
             return null;
-        }).when(messageRepository).insert(any());
+        }).when(messageRepository).update(any());
 
         firstService = newService(configuration, placementHelper, instanceHelper);
         secondService = newService(configuration, placementHelper, instanceHelper);
     }
 
-    @Test
-    void concurrentZones_claimEachLogicalBatchOnceWithoutExceedingRequestedCount() throws Exception {
-        // Every zone receives the same logical batches, whose counts sum to the original five.
-        // Both service instances read before either can claim, reproducing separate-pod races.
-        assertThat(claimConcurrently("batch-1", 2, "zone-a", "zone-b")).isEqualTo(1);
-        assertThat(claimConcurrently("batch-2", 2, "zone-a", "zone-b")).isEqualTo(1);
-        assertThat(claimConcurrently("batch-3", 1, "zone-a", "zone-b")).isEqualTo(1);
+    @AfterEach
+    void batchAcknowledgmentsDoNotUseConditionalInserts() {
+        verify(messageRepository, never()).insert(any());
+    }
 
-        assertThat(claimedBatches).hasSize(3);
+    @Test
+    void concurrentZones_withIndependentBatchIds_preserveBothAcknowledgments() throws Exception {
+        // Both pods read before either writes. These independent batches total the requested five;
+        // this does not assert an atomic aggregate-capacity limit across concurrent batches.
+        assertThat(claimConcurrently("batch-a", 2, "zone-a", "batch-b", 3, "zone-b"))
+                .isEqualTo(2);
+
+        assertThat(claimedBatches).containsOnlyKeys("batch-a", "batch-b");
+        assertThat(claimedBatches.get("batch-a").getZone()).isEqualTo("zone-a");
+        assertThat(claimedBatches.get("batch-b").getZone()).isEqualTo("zone-b");
         assertThat(claimedBatches.values().stream()
                 .mapToInt(SqsMessageEntity::getAcknowledgedInstances).sum()).isEqualTo(5);
-        verify(messageRepository, never()).update(any());
+        verify(messageRepository, times(2)).update(any());
     }
 
     @Test
@@ -153,102 +152,120 @@ class InternalInstanceServiceConcurrencyTest {
 
         assertThat(claimedBatches).hasSize(1);
         assertThat(claimedBatches.get("batch-1").getAcknowledgedInstances()).isEqualTo(2);
-        verify(messageRepository, never()).update(any());
+        verify(messageRepository, times(2)).update(any());
     }
 
     @Test
-    void concurrentFirstAcknowledgments_onlyWinningZoneUpdatesRequestStatus() throws Exception {
+    void concurrentFirstAcknowledgments_preserveBothBatchesAndRepairRequestOnce() throws Exception {
+        var repaired = new AtomicBoolean();
         when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
-                Optional.of(requestEntity(PENDING_EVALUATION, false)));
+                Optional.of(requestEntity(repaired.get()
+                        ? PENDING_FULFILLMENT : PENDING_EVALUATION, repaired.get())));
+        when(requestRepository.updateStatusIfPendingEvaluation(any()))
+                .thenAnswer(invocation -> repaired.compareAndSet(false, true));
 
-        assertThat(claimConcurrently("batch-1", 2, "zone-a", "zone-b")).isEqualTo(1);
+        assertThat(claimConcurrently("batch-a", 2, "zone-a", "batch-b", 3, "zone-b"))
+                .isEqualTo(2);
 
-        verify(requestRepository).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, times(2)).updateStatusIfPendingEvaluation(any());
         verify(requestRepository, never()).update(any());
-        assertThat(claimedBatches).hasSize(1);
+        verify(auditService).sendAuditEventForInstanceRequest(any(), any(), any());
+        assertThat(claimedBatches).containsOnlyKeys("batch-a", "batch-b");
     }
 
     @ParameterizedTest
-    @MethodSource("uncertainClaimWriteFailures")
-    void uncertainClaimWrite_sameOwnerRecoversAndRepairsRequest(Throwable cause) {
-        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
-                Optional.of(requestEntity(PENDING_EVALUATION, false)));
-        stubClaimWriteFailure(cause, "zone-a");
+    @CsvSource({"GFN,GFN,SPOT", "GFN,GFN,RESERVED", "GFN,GFN,RESERVED_BACKUP",
+            "BYOC,ONPREM,SPOT", "OCI,OCI,SPOT"})
+    void independentZoneBatches_preserveProviderAndCapacityMetadata(
+            ResourceProvider resourceProvider, CloudProvider cloudProvider,
+            CapacityType capacityType) {
+        var request = requestEntity(PENDING_FULFILLMENT, true);
+        request.setResourceProvider(resourceProvider);
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenReturn(Optional.of(request));
+        when(placementHelper.validateInstancePlacement(any(), anyString(), eq(DUMMY_REQUEST_ID)))
+                .thenAnswer(invocation -> getDummyInstancePlacementValidationResponse(
+                        invocation.getArgument(0), cloudProvider, resourceProvider));
+        for (String zone : List.of("zone-a", "zone-b")) {
+            UUID reservationId = capacityType == CapacityType.SPOT ? null : UUID.randomUUID();
+            if (reservationId != null) {
+                when(reservationValidation.validateAndGetReservationEntity(reservationId))
+                        .thenReturn(Optional.of(ReservationEntity.builder()
+                                .reservationId(reservationId)
+                                .ncaId(DUMMY_NON_BYOC_NCA_ID)
+                                .clusterId(zone)
+                                .reservedGpuCount(3)
+                                .availableGpuCount(3.0)
+                                .build()));
+            }
+            int count = zone.equals("zone-a") ? 2 : 3;
+            var update = new SpotInstanceRequestStatusUpdateRequest(PENDING_FULFILLMENT,
+                    zone + "-batch", count, new InstancePlacement(zone),
+                    reservationId, capacityType);
+            firstService.updateInstanceRequestStatus(zone, DUMMY_REQUEST_ID,
+                    update, new HashMap<>());
 
-        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
-
-        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
-                DUMMY_REQUEST_ID, "batch-1");
-        verify(messageRepository, never()).findByRequestIdAndMessageBatchId(any(), any());
-        verify(messageRepository, never()).update(any());
-        verify(requestRepository).updateStatusIfPendingEvaluation(any());
-        assertThat(claimedBatches).hasSize(1);
-        assertThat(claimedBatches.get("batch-1").getZone()).isEqualTo("zone-a");
-        assertThat(claimedBatches.get("batch-1").getAcknowledgedInstances()).isEqualTo(2);
-    }
-
-    @ParameterizedTest
-    @MethodSource("uncertainClaimWriteFailures")
-    void uncertainClaimWrite_otherOwnerRejectsWithoutChangingClaim(Throwable cause) {
-        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
-                Optional.of(requestEntity(PENDING_EVALUATION, false)));
-        stubClaimWriteFailure(cause, "zone-a");
-
-        assertThat(tryClaim(secondService, "batch-1", 2, "zone-b")).isZero();
-
-        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
-                DUMMY_REQUEST_ID, "batch-1");
-        verify(messageRepository, never()).update(any());
-        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
-        assertThat(claimedBatches).hasSize(1);
-        assertThat(claimedBatches.get("batch-1").getZone()).isEqualTo("zone-a");
-        assertNoRequestLifecycleEvents();
-    }
-
-    @ParameterizedTest
-    @MethodSource("uncertainClaimWriteFailures")
-    void uncertainClaimWrite_withoutOwnerPreservesOriginalFailure(Throwable cause) {
-        var failure = stubClaimWriteFailure(cause, null);
-
-        var actual = assertThrows(IcmsInternalServerException.class, () ->
-                tryClaim(firstService, "batch-1", 2, "zone-a"));
-
-        assertThat(actual).isSameAs(failure);
-        assertThat(claimedBatches).isEmpty();
-        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
-                DUMMY_REQUEST_ID, "batch-1");
-        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
-        assertNoRequestLifecycleEvents();
+            var stored = claimedBatches.get(zone + "-batch");
+            assertThat(stored.getZone()).isEqualTo(zone);
+            assertThat(stored.getAcknowledgedInstances()).isEqualTo(count);
+            assertThat(stored.getCloudProvider()).isEqualTo(cloudProvider.toString());
+            assertThat(stored.getCapacityType()).isEqualTo(capacityType);
+            assertThat(stored.getReservationId()).isEqualTo(reservationId);
+        }
+        assertThat(claimedBatches).containsOnlyKeys("zone-a-batch", "zone-b-batch");
+        verify(messageRepository, times(2)).update(any());
     }
 
     @Test
-    void uncertainClaimWrite_failedRecoveryPreservesOriginalFailureAndCause() {
-        var failure = stubClaimWriteFailure(unknownCasResult(), "zone-a");
-        var recoveryFailure = new IcmsInternalServerException("Claim recovery read failed");
-        when(messageRepository.findClaimByRequestIdAndMessageBatchId(
-                DUMMY_REQUEST_ID, "batch-1")).thenThrow(recoveryFailure);
+    void independentBatches_afterCapacityIsAcknowledged_rejectFurtherAcknowledgments() {
+        assertThat(tryClaim(firstService, "batch-a", 2, "zone-a")).isEqualTo(1);
+        assertThat(tryClaim(secondService, "batch-b", 3, "zone-b")).isEqualTo(1);
 
-        var actual = assertThrows(IcmsInternalServerException.class, () ->
-                tryClaim(firstService, "batch-1", 2, "zone-a"));
+        assertThat(tryClaim(firstService, "batch-c", 1, "zone-a")).isZero();
 
-        assertThat(actual).isSameAs(failure);
-        assertThat(actual.getSuppressed()).containsExactly(recoveryFailure);
-        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
-        assertNoRequestLifecycleEvents();
+        assertThat(claimedBatches).containsOnlyKeys("batch-a", "batch-b");
+        verify(messageRepository, times(2)).update(any());
     }
 
     @ParameterizedTest
-    @MethodSource("otherClaimWriteFailures")
-    void unrelatedClaimWriteFailure_isNotTreatedAsContention(Throwable cause) {
-        var failure = stubClaimWriteFailure(cause, "zone-a");
+    @EnumSource(value = SpotRequestStatusCode.class,
+            names = {"CANNOT_FULFILL", "SCHEDULE_EXPIRED"})
+    void failedBatch_allowsIndependentBatchFromAnotherZoneToUseReleasedCapacity(
+            SpotRequestStatusCode failureStatus) {
+        assertThat(tryClaim(firstService, "batch-a", 2, "zone-a")).isEqualTo(1);
+        firstService.updateInstanceRequestStatus("zone-a", DUMMY_REQUEST_ID,
+                new SpotInstanceRequestStatusUpdateRequest(failureStatus,
+                        "batch-a", 2, new InstancePlacement("zone-a"), null, CapacityType.SPOT),
+                new HashMap<>());
+
+        assertThat(tryClaim(secondService, "batch-b", 5, "zone-b")).isEqualTo(1);
+
+        assertThat(claimedBatches).containsOnlyKeys("batch-a", "batch-b");
+        assertThat(claimedBatches.get("batch-a").getStatus()).isEqualTo(failureStatus);
+        assertThat(claimedBatches.get("batch-b").getAcknowledgedInstances()).isEqualTo(5);
+        assertThat(claimedBatches.get("batch-b").getZone()).isEqualTo("zone-b");
+        verify(messageRepository, times(3)).update(any());
+    }
+
+    @Test
+    void batchUpsertFailure_preservesOriginalErrorWithoutAcceptingRequest() {
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
+                Optional.of(requestEntity(PENDING_EVALUATION, false)));
+        var cause = new IllegalStateException("Database unavailable");
+        var failure = new IcmsInternalServerException("Batch upsert failed", cause);
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(messageRepository).update(any());
 
         var actual = assertThrows(IcmsInternalServerException.class, () ->
                 tryClaim(firstService, "batch-1", 2, "zone-a"));
 
         assertThat(actual).isSameAs(failure);
-        verify(messageRepository, never()).findClaimByRequestIdAndMessageBatchId(any(), any());
+        assertThat(actual.getCause()).isSameAs(cause);
+        assertThat(actual.getStatusCode().value()).isEqualTo(500);
+        assertThat(claimedBatches).isEmpty();
         verify(messageRepository, never()).findByRequestIdAndMessageBatchId(any(), any());
         verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        verify(telemetryEventClient, never()).triggerEvent(any());
         assertNoRequestLifecycleEvents();
     }
 
@@ -269,7 +286,7 @@ class InternalInstanceServiceConcurrencyTest {
         verify(requestRepository, times(2)).updateStatusIfPendingEvaluation(any());
         verify(requestRepository, never()).update(any());
         assertThat(claimedBatches).hasSize(1);
-        verify(messageRepository).insert(any());
+        verify(messageRepository).update(any());
     }
 
     @ParameterizedTest
@@ -311,11 +328,11 @@ class InternalInstanceServiceConcurrencyTest {
                 var order = inOrder(requestRepository, messageRepository);
                 order.verify(requestRepository)
                         .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
-                order.verify(messageRepository).insert(any());
+                order.verify(messageRepository).update(any());
             }
         }
         if (duplicate) {
-            verify(messageRepository, never()).insert(any());
+            verify(messageRepository, never()).update(any());
             assertThat(claimedBatches.get("batch-1")).isSameAs(winner);
         }
         verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
@@ -354,7 +371,7 @@ class InternalInstanceServiceConcurrencyTest {
         verify(requestRepository).enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
         verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
         verify(requestRepository, never()).update(any());
-        verify(messageRepository, never()).insert(any());
+        verify(messageRepository, never()).update(any());
         assertNoRequestLifecycleEvents();
     }
 
@@ -370,7 +387,7 @@ class InternalInstanceServiceConcurrencyTest {
                 () -> tryClaim(firstService, "batch-1", 2, "zone-a"));
 
         assertThat(claimedBatches).isEmpty();
-        verify(messageRepository, never()).insert(any());
+        verify(messageRepository, never()).update(any());
         verify(requestRepository, never()).update(any());
         assertNoRequestLifecycleEvents();
     }
@@ -490,7 +507,7 @@ class InternalInstanceServiceConcurrencyTest {
 
         assertThat(claimedBatches).hasSize(1);
         assertThat(claimedBatches.get("batch-1").getAcknowledgedInstances()).isIn(2, 3);
-        verify(messageRepository, never()).update(any());
+        verify(messageRepository, times(2)).update(any());
     }
 
     @Test
@@ -507,7 +524,7 @@ class InternalInstanceServiceConcurrencyTest {
         assertThat(tryClaim(firstService, "batch-1", 3, "zone-a")).isEqualTo(1);
 
         assertThat(winner.getAcknowledgedInstances()).isEqualTo(2);
-        verify(messageRepository, never()).insert(any());
+        verify(messageRepository, never()).update(any());
     }
 
     @ParameterizedTest
@@ -526,42 +543,6 @@ class InternalInstanceServiceConcurrencyTest {
 
         assertThat(claimedBatches.get("batch-1")).isEqualTo(failed);
         assertThat(failed.getStatus()).isEqualTo(status);
-        verify(messageRepository, never()).insert(any());
-        verify(messageRepository, never()).update(any());
-    }
-
-    @ParameterizedTest
-    @EnumSource(value = SpotRequestStatusCode.class,
-            names = {"CANNOT_FULFILL", "SCHEDULE_EXPIRED"})
-    void staleBatchList_preservesWinningZoneRetryAfterTerminalStatus(
-            SpotRequestStatusCode status) {
-        var failed = terminalBatch(status);
-        claimedBatches.put("batch-1", failed);
-        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID)).thenReturn(List.of());
-
-        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
-        assertThat(tryClaim(secondService, "batch-1", 2, "zone-b")).isZero();
-        assertThat(tryClaim(firstService, "batch-1", 3, "zone-a")).isEqualTo(1);
-
-        assertThat(claimedBatches.get("batch-1")).isEqualTo(failed);
-        assertThat(failed.getStatus()).isEqualTo(status);
-        verify(messageRepository, times(3)).insert(any());
-        verify(messageRepository, never()).update(any());
-    }
-
-    @ParameterizedTest
-    @EnumSource(value = SpotRequestStatusCode.class,
-            names = {"CANNOT_FULFILL", "SCHEDULE_EXPIRED"})
-    void concurrentTerminalRetries_keepOriginalWinningZone(SpotRequestStatusCode status)
-            throws Exception {
-        var failed = terminalBatch(status);
-        claimedBatches.put("batch-1", failed);
-
-        assertThat(claimConcurrently("batch-1", 2, "zone-a", "zone-b")).isEqualTo(1);
-
-        assertThat(claimedBatches).containsOnlyKeys("batch-1");
-        assertThat(claimedBatches.get("batch-1")).isSameAs(failed);
-        verify(messageRepository, times(2)).insert(any());
         verify(messageRepository, never()).update(any());
     }
 
@@ -572,11 +553,6 @@ class InternalInstanceServiceConcurrencyTest {
             SpotRequestStatusCode failureStatus) {
         when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
                 .thenAnswer(invocation -> List.copyOf(claimedBatches.values()));
-        doAnswer(invocation -> {
-            SqsMessageEntity entity = invocation.getArgument(0);
-            claimedBatches.put(entity.getKey().getMessageBatchId(), entity);
-            return null;
-        }).when(messageRepository).update(any());
 
         assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
         firstService.updateInstanceRequestStatus("zone-a", DUMMY_REQUEST_ID,
@@ -591,7 +567,7 @@ class InternalInstanceServiceConcurrencyTest {
         assertThat(claimedBatches).containsOnlyKeys("batch-1");
         assertThat(claimedBatches.get("batch-1").getZone()).isEqualTo("zone-a");
         assertThat(claimedBatches.get("batch-1").getAcknowledgedInstances()).isEqualTo(2);
-        verify(messageRepository).insert(any());
+        verify(messageRepository, times(2)).update(any());
         verify(messageRepository).update(argThat(entity -> entity.getStatus() == failureStatus));
     }
 
@@ -612,11 +588,6 @@ class InternalInstanceServiceConcurrencyTest {
                 .thenReturn(Optional.of(reservation));
         when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
                 .thenAnswer(invocation -> List.copyOf(claimedBatches.values()));
-        doAnswer(invocation -> {
-            SqsMessageEntity entity = invocation.getArgument(0);
-            claimedBatches.put(entity.getKey().getMessageBatchId(), entity);
-            return null;
-        }).when(messageRepository).update(any());
         var pending = new SpotInstanceRequestStatusUpdateRequest(PENDING_FULFILLMENT,
                 "batch-1", 2, new InstancePlacement("zone-a"), reservationId, capacityType);
 
@@ -645,7 +616,7 @@ class InternalInstanceServiceConcurrencyTest {
         assertThat(claim.getAcknowledgedInstances()).isEqualTo(2);
         assertThat(claim.getReservationId()).isEqualTo(reservationId);
         assertThat(claim.getCapacityType()).isEqualTo(capacityType);
-        verify(messageRepository).insert(any());
+        verify(messageRepository, times(2)).update(any());
         verify(messageRepository).update(argThat(
                 entity -> entity.getStatus() == SpotRequestStatusCode.CANNOT_FULFILL));
     }
@@ -676,11 +647,17 @@ class InternalInstanceServiceConcurrencyTest {
 
     private int claimConcurrently(String batchId, int count, String firstZone, String secondZone)
             throws Exception {
-        return claimConcurrently(batchId, count, count, firstZone, secondZone);
+        return claimConcurrently(batchId, count, firstZone, batchId, count, secondZone);
     }
 
     private int claimConcurrently(String batchId, int firstCount, int secondCount,
             String firstZone, String secondZone) throws Exception {
+        return claimConcurrently(batchId, firstCount, firstZone,
+                batchId, secondCount, secondZone);
+    }
+
+    private int claimConcurrently(String firstBatchId, int firstCount, String firstZone,
+            String secondBatchId, int secondCount, String secondZone) throws Exception {
         var reads = new CyclicBarrier(2);
         doAnswer(invocation -> {
             reads.await(5, TimeUnit.SECONDS);
@@ -688,9 +665,9 @@ class InternalInstanceServiceConcurrencyTest {
         }).when(messageRepository).findByRequestId(DUMMY_REQUEST_ID);
         try (var executor = Executors.newFixedThreadPool(2)) {
             var first = executor.submit(() ->
-                    tryClaim(firstService, batchId, firstCount, firstZone));
+                    tryClaim(firstService, firstBatchId, firstCount, firstZone));
             var second = executor.submit(() ->
-                    tryClaim(secondService, batchId, secondCount, secondZone));
+                    tryClaim(secondService, secondBatchId, secondCount, secondZone));
             return first.get(10, TimeUnit.SECONDS) + second.get(10, TimeUnit.SECONDS);
         }
     }
@@ -704,42 +681,6 @@ class InternalInstanceServiceConcurrencyTest {
         } catch (PreConditionFailedException expected) {
             return 0;
         }
-    }
-
-    private IcmsInternalServerException stubClaimWriteFailure(Throwable cause, String ownerZone) {
-        var failure = new IcmsInternalServerException("Failed to insert sqsMessageEntity",
-                new CassandraUncategorizedException("Query", cause));
-        doAnswer(invocation -> {
-            SqsMessageEntity entity = invocation.getArgument(0);
-            if (ownerZone != null) {
-                claimedBatches.putIfAbsent(entity.getKey().getMessageBatchId(),
-                        entity.toBuilder().zone(ownerZone).build());
-            }
-            throw failure;
-        }).when(messageRepository).insert(any());
-        when(messageRepository.findClaimByRequestIdAndMessageBatchId(
-                eq(DUMMY_REQUEST_ID), anyString())).thenAnswer(invocation ->
-                Optional.ofNullable(claimedBatches.get(invocation.getArgument(1))));
-        return failure;
-    }
-
-    private static Stream<Throwable> uncertainClaimWriteFailures() {
-        return Stream.of(unknownCasResult(),
-                new WriteTimeoutException(null, DefaultConsistencyLevel.LOCAL_SERIAL,
-                        1, 2, DefaultWriteType.CAS),
-                AllNodesFailedException.fromErrors(
-                        List.of(Map.entry(mock(Node.class), unknownCasResult()))));
-    }
-
-    private static CASWriteUnknownException unknownCasResult() {
-        return new CASWriteUnknownException(null, DefaultConsistencyLevel.LOCAL_SERIAL, 1, 2);
-    }
-
-    private static Stream<Throwable> otherClaimWriteFailures() {
-        return Stream.of(new IllegalStateException("Database unavailable"),
-                new IllegalStateException("CAS operation result is unknown"),
-                new WriteTimeoutException(null, DefaultConsistencyLevel.LOCAL_QUORUM,
-                        1, 2, DefaultWriteType.SIMPLE));
     }
 
     private void prepareRequestAdvancementDuringAcknowledgment(
