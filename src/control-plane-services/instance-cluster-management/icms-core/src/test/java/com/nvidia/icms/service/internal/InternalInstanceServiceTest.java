@@ -98,6 +98,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
@@ -211,6 +212,35 @@ class InternalInstanceServiceTest {
                 .validateAndGetReservationEntity(Mockito.any());
         verify(reservationCapacityValidationHelper, Mockito.never())
                 .validateReservationBackupCapacityForRequestStateUpdate(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @EnumSource(value = SpotInstanceRequestState.class, names = {"CANCELED", "CLOSED"})
+    void updateInstanceRequestStatus_withIneligibleParent_emitsRejectionAndReturns412(
+            SpotInstanceRequestState state) {
+        var parent = InstanceRequestV2Entity.builder()
+                .requestId(DUMMY_REQUEST_ID)
+                .state(state)
+                .build();
+        when(instanceRequestV2Repository.findRequestById(DUMMY_REQUEST_ID))
+                .thenReturn(Optional.of(parent));
+        var update = new SpotInstanceRequestStatusUpdateRequest(
+                PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID, 1,
+                getDummyInstancePlacement(), null, null);
+
+        var exception = assertThrows(PreConditionFailedException.class, () ->
+                internalInstanceService.updateInstanceRequestStatus(
+                        DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, update, auditProps));
+
+        assertEquals(412, exception.getStatusCode().value());
+        verify(telemetryEventClient).triggerEvent(Mockito.argThat(metrics ->
+                metrics.size() == 1
+                        && Events.PRE_CONDITION_FAILED.toString()
+                                .equals(metrics.getFirst().getEventName())
+                        && DUMMY_REQUEST_ID.equals(metrics.getFirst().getRequestId())
+                        && String.valueOf(state).equals(metrics.getFirst().getRequestState())));
+        verifyNoInteractions(sqsMessageRepository);
     }
 
     // Legacy flow for pending-fulfillment

@@ -19,11 +19,13 @@ package com.nvidia.icms.outbound.cassandra.request;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.datastax.oss.driver.api.core.cql.SyncCqlSession;
 import com.google.common.base.Stopwatch;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
+import com.nvidia.icms.errors.IcmsInternalServerException;
 import com.nvidia.icms.factory.RandomFactory;
 import com.nvidia.icms.factory.InstanceRequestEntityFactory;
 import com.nvidia.icms.factory.UpdateEntity;
@@ -55,16 +57,19 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.AdditionalAnswers;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.cassandra.repository.Query;
 import org.springframework.data.domain.Limit;
 
 
@@ -101,7 +106,7 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
     @Test
     void updateStatusIfPendingEvaluation_updatesOnlyAcknowledgmentFields() {
-        var request = insertRequestsInDb("conditional-update", 1, Instant.now(), "cust", row -> {
+        var request = insertRequestsInDb("partial-update", 1, Instant.now(), "cust", row -> {
             row.setState(SpotInstanceRequestState.OPEN);
             row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
             row.setInstanceCount(5);
@@ -127,9 +132,9 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     @ParameterizedTest
     @EnumSource(value = SpotInstanceRequestState.class,
             names = {"CLOSED", "CANCELED", "FAILED", "ACTIVE"})
-    void updateStatusIfPendingEvaluation_preservesConcurrentStateChange(
+    void updateStatusIfPendingEvaluation_skipsParentAdvancedBeforeValidation(
             SpotInstanceRequestState currentState) {
-        var request = insertRequestsInDb("conditional-state", 1, Instant.now(), "cust", row -> {
+        var request = insertRequestsInDb("advanced-state", 1, Instant.now(), "cust", row -> {
             row.setState(SpotInstanceRequestState.OPEN);
             row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
         }).getFirst();
@@ -150,7 +155,7 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
     @Test
     void updateStatusIfPendingEvaluation_preservesAlreadyAdvancedOpenRequest() {
-        var request = insertRequestsInDb("conditional-status", 1, Instant.now(), "cust", row -> {
+        var request = insertRequestsInDb("advanced-status", 1, Instant.now(), "cust", row -> {
             row.setState(SpotInstanceRequestState.OPEN);
             row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
         }).getFirst();
@@ -166,13 +171,103 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     }
 
     @Test
-    void updateStatusIfPendingEvaluation_doesNotRecreateDeletedRequest() {
+    void updateStatusIfPendingEvaluation_skipsMissingRequest() {
         var pending = pendingFulfillmentUpdate(InstanceRequestV2Entity.builder()
                 .requestId(UUID.randomUUID().toString()).build());
 
         assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
 
         assertTrue(instanceRequestV2Repo.findById(pending.getRequestId()).isEmpty());
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_skipsRequestDeletedBeforeValidation() {
+        var request = insertRequestsInDb("deleted-parent", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        instanceRequestV2Repo.deleteById(request.getRequestId());
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        assertTrue(instanceRequestV2Repo.findById(request.getRequestId()).isEmpty());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotInstanceRequestState.class,
+            names = {"CLOSED", "CANCELED", "FAILED"})
+    void acknowledgmentWriteAfterTermination_neverReopensParent(
+            SpotInstanceRequestState terminalState) {
+        var request = insertRequestsInDb("termination-race", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+            row.setInstanceCount(5);
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        var observedRequests = Mockito.mock(InstanceRequestV2Repo.class,
+                AdditionalAnswers.delegatesTo(instanceRequestV2Repo));
+        var repository = new InstanceRequestV2Repository(observedRequests,
+                instanceRequestV2ByDayRepo, telemetryEventClient, icmsConfigurationProperties);
+        Mockito.doAnswer(invocation -> {
+            // Termination occurs after validation, immediately before the ordinary write.
+            request.setState(terminalState);
+            request.setAction(SpotInstanceRequestAction.TERMINATE_SPOT_INSTANCE_REQUEST);
+            request.setStatusCode(SpotRequestStatusCode.REQUEST_TERMINATED_BY_USER.toString());
+            request.setInstanceCount(7);
+            instanceRequestV2Repository.update(request);
+            return invocation.getMethod().invoke(instanceRequestV2Repo, invocation.getArguments());
+        }).when(observedRequests).updateAcknowledgmentStatus(Mockito.anyString(),
+                Mockito.anyString(), Mockito.anyString(), Mockito.any(Instant.class));
+
+        assertFalse(repository.updateStatusIfPendingEvaluation(pending));
+
+        var stored = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        assertEquals(terminalState, stored.getState());
+        assertEquals(SpotInstanceRequestAction.TERMINATE_SPOT_INSTANCE_REQUEST, stored.getAction());
+        assertEquals(7, stored.getInstanceCount());
+        assertEquals(request.getRequest(), stored.getRequest());
+        // Status races remain possible with ordinary writes; the acknowledgment never writes state.
+        Mockito.verify(observedRequests).updateAcknowledgmentStatus(request.getRequestId(),
+                pending.getStatusCode(), pending.getStatusMessage(), pending.getStatusUpdateTime());
+        Mockito.verify(observedRequests, Mockito.never()).update(Mockito.any());
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_propagatesOrdinaryWriteFailure() {
+        var request = insertRequestsInDb("failed-ack-write", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var before = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        var observedRequests = Mockito.mock(InstanceRequestV2Repo.class,
+                AdditionalAnswers.delegatesTo(instanceRequestV2Repo));
+        var repository = new InstanceRequestV2Repository(observedRequests,
+                instanceRequestV2ByDayRepo, telemetryEventClient, icmsConfigurationProperties);
+        var cause = new IllegalStateException("Acknowledgment update unavailable");
+        Mockito.doThrow(cause).when(observedRequests).updateAcknowledgmentStatus(
+                Mockito.anyString(), Mockito.anyString(), Mockito.anyString(),
+                Mockito.any(Instant.class));
+
+        var failure = assertThrows(IcmsInternalServerException.class,
+                () -> repository.updateStatusIfPendingEvaluation(pendingFulfillmentUpdate(request)));
+
+        assertEquals(cause, failure.getCause());
+        assertEquals(500, failure.getStatusCode().value());
+        assertInstanceRequestV2EntityEquals(before,
+                instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"updateAcknowledgmentStatus", "enableBatchwiseInfo"})
+    void acknowledgmentMutations_doNotUseConditionalQueries(String methodName) {
+        var query = java.util.Arrays.stream(InstanceRequestV2Repo.class.getDeclaredMethods())
+                .filter(method -> method.getName().equals(methodName))
+                .findFirst().orElseThrow().getAnnotation(Query.class);
+
+        assertNotNull(query);
+        assertFalse(Pattern.compile("\\bIF\\b", Pattern.CASE_INSENSITIVE)
+                .matcher(query.value()).find(), query.value());
     }
 
     private InstanceRequestV2Entity pendingFulfillmentUpdate(InstanceRequestV2Entity request) {

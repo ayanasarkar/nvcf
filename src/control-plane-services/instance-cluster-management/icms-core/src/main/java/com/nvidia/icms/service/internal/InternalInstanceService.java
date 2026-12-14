@@ -495,8 +495,8 @@ public class InternalInstanceService {
             GenericMetric genericMetric,
             CloudProvider cloudProvider,
             @Nullable String clusterName) {
-        // A batch upsert can survive a failed parent write. Check the stored state atomically and
-        // update only the acknowledgment fields, so a stale snapshot cannot reopen a request.
+        // A batch upsert can survive a failed parent write. Recheck current state around
+        // acknowledgment-only updates; never write lifecycle state from the stale snapshot.
         if (instanceRequestEntity.getState() == SpotInstanceRequestState.OPEN
                 && Objects.equals(instanceRequestEntity.getStatusCode(),
                         SpotRequestStatusCode.PENDING_EVALUATION.toString())) {
@@ -746,7 +746,7 @@ public class InternalInstanceService {
                     .withCustomer(instanceRequestEntity.getCustomer())
                     .withInstanceCount(instanceRequestEntity.getInstanceCount())
                     .withResourceProvider(instanceRequestEntity.getResourceProvider())
-                    .withRequestState(instanceRequestEntity.getState().toString())
+                    .withRequestState(String.valueOf(instanceRequestEntity.getState()))
                     .withMessageBatchId(updateRequest.getMessageBatchId())
                     .withSqsMessageAcknowledgeInstanceCount(updateRequest.getInstanceCount())
                     .withClusterId(getClusterIdFromRequest(updateRequest))

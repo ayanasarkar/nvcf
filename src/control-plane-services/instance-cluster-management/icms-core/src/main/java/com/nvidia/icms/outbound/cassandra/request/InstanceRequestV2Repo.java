@@ -40,22 +40,15 @@ public interface InstanceRequestV2Repo extends
 
     @Query("UPDATE requests SET status_code = :statusCode, status_message = :statusMessage, "
             + "status_update_time = :statusUpdateTime, check_batchwise_info = true "
-            + "WHERE request_id = :requestId "
-            + "IF state = :expectedState AND status_code = :expectedStatusCode")
-    ResultSet updateStatusIfStateAndStatusCode(
+            + "WHERE request_id = :requestId")
+    void updateAcknowledgmentStatus(
             @Param("requestId") String requestId,
             @Param("statusCode") String statusCode,
             @Param("statusMessage") String statusMessage,
-            @Param("statusUpdateTime") Instant statusUpdateTime,
-            @Param("expectedState") String expectedState,
-            @Param("expectedStatusCode") String expectedStatusCode);
+            @Param("statusUpdateTime") Instant statusUpdateTime);
 
-    @Query("UPDATE requests SET check_batchwise_info = true WHERE request_id = :requestId "
-            + "IF state IN (:openState, :activeState)")
-    ResultSet enableBatchwiseInfoIfOpenOrActive(
-            @Param("requestId") String requestId,
-            @Param("openState") String openState,
-            @Param("activeState") String activeState);
+    @Query("UPDATE requests SET check_batchwise_info = true WHERE request_id = :requestId")
+    void enableBatchwiseInfo(@Param("requestId") String requestId);
 
     /**
      * Backed by the {@code idx_requests_by_creation_day} storage-attached index.

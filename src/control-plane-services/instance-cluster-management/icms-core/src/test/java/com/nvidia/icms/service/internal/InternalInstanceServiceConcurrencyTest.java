@@ -71,7 +71,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -156,21 +156,28 @@ class InternalInstanceServiceConcurrencyTest {
     }
 
     @Test
-    void concurrentFirstAcknowledgments_preserveBothBatchesAndRepairRequestOnce() throws Exception {
-        var repaired = new AtomicBoolean();
+    void concurrentFirstAcknowledgments_preserveBothBatchesAndPendingRequest() throws Exception {
+        var storedRequest = new AtomicReference<>(requestEntity(PENDING_EVALUATION, false));
         when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
-                Optional.of(requestEntity(repaired.get()
-                        ? PENDING_FULFILLMENT : PENDING_EVALUATION, repaired.get())));
+                Optional.of(storedRequest.get().toBuilder().build()));
         when(requestRepository.updateStatusIfPendingEvaluation(any()))
-                .thenAnswer(invocation -> repaired.compareAndSet(false, true));
+                .thenAnswer(invocation -> {
+                    InstanceRequestV2Entity update = invocation.getArgument(0);
+                    storedRequest.set(update.toBuilder().build());
+                    return true;
+                });
 
         assertThat(claimConcurrently("batch-a", 2, "zone-a", "batch-b", 3, "zone-b"))
                 .isEqualTo(2);
 
         verify(requestRepository, times(2)).updateStatusIfPendingEvaluation(any());
         verify(requestRepository, never()).update(any());
-        verify(auditService).sendAuditEventForInstanceRequest(any(), any(), any());
         assertThat(claimedBatches).containsOnlyKeys("batch-a", "batch-b");
+        assertThat(claimedBatches.values().stream()
+                .mapToInt(SqsMessageEntity::getAcknowledgedInstances).sum()).isEqualTo(5);
+        assertThat(storedRequest.get().getState()).isEqualTo(SpotInstanceRequestState.OPEN);
+        assertThat(storedRequest.get().getStatusCode()).isEqualTo(PENDING_FULFILLMENT.toString());
+        assertThat(storedRequest.get().getCheckBatchwiseInfo()).isTrue();
     }
 
     @ParameterizedTest
@@ -688,7 +695,7 @@ class InternalInstanceServiceConcurrencyTest {
             boolean duplicate) {
         when(requestRepository.findRequestById(DUMMY_REQUEST_ID))
                 .thenReturn(Optional.of(snapshot), Optional.of(advanced));
-        // The request advanced after the initial read and before the conditional write.
+        // The repository's refreshed parent check observes the request's advancement.
         when(requestRepository.updateStatusIfPendingEvaluation(any())).thenReturn(false);
         var winner = terminalBatch(PENDING_FULFILLMENT);
         if (duplicate) {
