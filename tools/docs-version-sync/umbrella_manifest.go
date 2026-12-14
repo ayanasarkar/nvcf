@@ -225,31 +225,9 @@ func validateUmbrellaSourcesWithReader(root string, manifest *umbrellaManifest, 
 		if trimOutput(actual) != stack.SourceCommit {
 			return nil, fmt.Errorf("umbrella %s source tag does not resolve to %s", name, stack.SourceCommit)
 		}
-		data, err := readInventory(stack.InventoryAsset)
+		key, inventory, err := loadUmbrellaStackInventory(name, stack, readInventory)
 		if err != nil {
 			return nil, err
-		}
-		if umbrellaDigest(data) != stack.InventorySHA256 {
-			return nil, fmt.Errorf("umbrella %s inventory checksum mismatch", name)
-		}
-		inventory, err := parseResolvedStackInventory(data)
-		if err != nil {
-			return nil, fmt.Errorf("umbrella %s inventory: %w", name, err)
-		}
-		if inventory.Source != stack.source() {
-			return nil, fmt.Errorf("umbrella %s inventory source differs from the selected release", name)
-		}
-		key, _ := stackKeyForPlane(name)
-		spec, _ := stackInventorySpecByKey(key)
-		if err := validateInventoryPlaneOwnership(spec, inventory); err != nil {
-			return nil, err
-		}
-		for _, artifact := range inventory.Artifacts {
-			for _, source := range artifact.Sources {
-				if source.Plane != name {
-					return nil, fmt.Errorf("umbrella %s inventory contains an artifact owned by %s", name, source.Plane)
-				}
-			}
 		}
 		inventories[key] = inventory
 	}
@@ -257,6 +235,56 @@ func validateUmbrellaSourcesWithReader(root string, manifest *umbrellaManifest, 
 		return nil, err
 	}
 	return inventories, nil
+}
+
+// loadUmbrellaInventories reads and verifies the three selected inventories
+// without consulting git or the reviewed catalog. It returns them by stack key.
+func loadUmbrellaInventories(manifest *umbrellaManifest, readInventory func(string) ([]byte, error)) (map[string]resolvedStackInventory, error) {
+	inventories := map[string]resolvedStackInventory{}
+	for _, name := range releaseSetStackNames {
+		key, inventory, err := loadUmbrellaStackInventory(name, manifest.Stacks[name], readInventory)
+		if err != nil {
+			return nil, err
+		}
+		inventories[key] = inventory
+	}
+	if _, err := mergeResolvedStackInventories(inventories); err != nil {
+		return nil, err
+	}
+	return inventories, nil
+}
+
+// loadUmbrellaStackInventory reads one selected inventory and checks that it
+// is the exact asset the manifest pins: checksum, source release, and plane
+// ownership. It returns the inventory with its stack key.
+func loadUmbrellaStackInventory(name string, stack umbrellaStack, readInventory func(string) ([]byte, error)) (string, resolvedStackInventory, error) {
+	data, err := readInventory(stack.InventoryAsset)
+	if err != nil {
+		return "", resolvedStackInventory{}, err
+	}
+	if umbrellaDigest(data) != stack.InventorySHA256 {
+		return "", resolvedStackInventory{}, fmt.Errorf("umbrella %s inventory checksum mismatch", name)
+	}
+	inventory, err := parseResolvedStackInventory(data)
+	if err != nil {
+		return "", resolvedStackInventory{}, fmt.Errorf("umbrella %s inventory: %w", name, err)
+	}
+	if inventory.Source != stack.source() {
+		return "", resolvedStackInventory{}, fmt.Errorf("umbrella %s inventory source differs from the selected release", name)
+	}
+	key, _ := stackKeyForPlane(name)
+	spec, _ := stackInventorySpecByKey(key)
+	if err := validateInventoryPlaneOwnership(spec, inventory); err != nil {
+		return "", resolvedStackInventory{}, err
+	}
+	for _, artifact := range inventory.Artifacts {
+		for _, source := range artifact.Sources {
+			if source.Plane != name {
+				return "", resolvedStackInventory{}, fmt.Errorf("umbrella %s inventory contains an artifact owned by %s", name, source.Plane)
+			}
+		}
+	}
+	return key, inventory, nil
 }
 
 func validateUmbrellaCompatibilitySource(catalog *Catalog, name string, stack umbrellaStack) error {

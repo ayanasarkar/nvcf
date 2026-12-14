@@ -74,6 +74,26 @@ jobs:
             "${previous[@]}" --out "$RUNNER_TEMP/umbrella-assets"
           "$RUNNER_TEMP/docs-version-sync" umbrella publish --repo . \
             --target "$RELEASE_TARGET" --assets "$RUNNER_TEMP/umbrella-assets"
+          {
+            echo "UMBRELLA_MANIFEST=$manifest"
+            echo "UMBRELLA_INVENTORIES=$inventories"
+          } >> "$GITHUB_ENV"
+      - name: Check customer availability of selected artifacts
+        env:
+          NGC_EXTERNAL_API_KEY: ${{ secrets.NGC_EXTERNAL_API_KEY }}
+          RELEASE_MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Validate and draft only report: the draft is created before the
+          # artifacts are published to the customer catalog (see
+          # docs/dev/umbrella-releases.md). Promote fails on any required
+          # artifact or bundle that customers cannot pull.
+          availability_mode=report
+          if [[ "$RELEASE_MODE" == promote ]]; then availability_mode=enforce; fi
+          "$RUNNER_TEMP/docs-version-sync" umbrella availability \
+            --manifest "$UMBRELLA_MANIFEST" --inventories "$UMBRELLA_INVENTORIES" \
+            --mode "$availability_mode" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload draft or promote after asset readback
         if: inputs.mode != 'validate'
         env:

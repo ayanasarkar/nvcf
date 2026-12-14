@@ -216,14 +216,7 @@ func testUmbrellaPublisherE2E(t *testing.T, releaseLocal bool) {
 }
 
 func TestUmbrellaPublisherTriggerIsolation(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", ".github/workflows/publish-umbrella-release.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workflow map[string]any
-	if err := yaml.Unmarshal(data, &workflow); err != nil {
-		t.Fatal(err)
-	}
+	workflow, data := readPublishUmbrellaWorkflow(t)
 	triggers := workflow["on"].(map[string]any)
 	if len(triggers) != 1 || triggers["workflow_dispatch"] == nil {
 		t.Fatal("umbrella publication must only be manually dispatched")
@@ -239,14 +232,7 @@ func TestUmbrellaPublisherTriggerIsolation(t *testing.T) {
 }
 
 func TestUmbrellaPublisherRetainsReviewedTarget(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", ".github/workflows/publish-umbrella-release.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workflow map[string]any
-	if err := yaml.Unmarshal(data, &workflow); err != nil {
-		t.Fatal(err)
-	}
+	workflow, _ := readPublishUmbrellaWorkflow(t)
 	inputs := workflow["on"].(map[string]any)["workflow_dispatch"].(map[string]any)["inputs"].(map[string]any)
 	if inputs["target"].(map[string]any)["required"] != true {
 		t.Fatal("release target must be required")
@@ -332,5 +318,152 @@ func TestUmbrellaValidationCoversPublisherWorkflows(t *testing.T) {
 		if !found {
 			t.Fatalf("umbrella validation does not run for %s", required)
 		}
+	}
+}
+
+func readPublishUmbrellaWorkflow(t *testing.T) (map[string]any, []byte) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github/workflows/publish-umbrella-release.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow map[string]any
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	return workflow, data
+}
+
+// availabilityGateStep returns the publish job and the position and body of
+// its single availability step.
+func availabilityGateStep(t *testing.T, workflow map[string]any) (map[string]any, int, map[string]any) {
+	t.Helper()
+	job := workflow["jobs"].(map[string]any)["publish"].(map[string]any)
+	gate := -1
+	var gateStep map[string]any
+	for index, raw := range job["steps"].([]any) {
+		step := raw.(map[string]any)
+		if script, _ := step["run"].(string); strings.Contains(script, "umbrella availability") {
+			if gate != -1 {
+				t.Fatal("availability must run in exactly one step")
+			}
+			gate, gateStep = index, step
+		}
+	}
+	if gate == -1 {
+		t.Fatal("publish job has no availability step")
+	}
+	return job, gate, gateStep
+}
+
+func TestUmbrellaPublisherGatesPromotionOnAvailability(t *testing.T) {
+	workflow, data := readPublishUmbrellaWorkflow(t)
+	job, gate, gateStep := availabilityGateStep(t, workflow)
+	// The step must run in every mode and its failure must stop the job.
+	// For example, `if: inputs.mode == 'promote'` would drop the validate
+	// and draft reports, and `continue-on-error` would let promotion write.
+	if gateStep["if"] != nil || gateStep["continue-on-error"] != nil {
+		t.Fatal("availability step must run in every mode and stop the job when it fails")
+	}
+	gateEnv, _ := gateStep["env"].(map[string]any)
+	if gateEnv["RELEASE_MODE"] != "${{ inputs.mode }}" {
+		t.Fatal("availability step must choose its mode from the dispatched mode")
+	}
+	// The key may reach the availability step only. The workflow reads no
+	// other secret, so any second mention of the secrets context is a leak in
+	// some spelling: `NGC_KEY: ${{ secrets.NGC_EXTERNAL_API_KEY }}` in the job
+	// env, `secrets['NGC_EXTERNAL_API_KEY']`, `toJSON(secrets)`, or
+	// `secrets: inherit`. GitHub matches context names without case.
+	secret := "${{ secrets." + customerAccessKeyVariable + " }}"
+	if gateEnv[customerAccessKeyVariable] != secret {
+		t.Fatalf("availability step must read %s from the repository secret", customerAccessKeyVariable)
+	}
+	if count := strings.Count(strings.ToLower(string(data)), "secrets"); count != 1 {
+		t.Fatalf("workflow mentions secrets %d times; only the availability step may read %s", count, customerAccessKeyVariable)
+	}
+	// Writing the key to GITHUB_ENV or GITHUB_OUTPUT would hand it to every
+	// later step, including the release write.
+	if script, _ := gateStep["run"].(string); strings.Contains(script, "GITHUB_ENV") || strings.Contains(script, "GITHUB_OUTPUT") {
+		t.Fatal("availability step must not pass values to later steps")
+	}
+	assemble, firstWrite := -1, -1
+	assembleScript := ""
+	for index, raw := range job["steps"].([]any) {
+		step := raw.(map[string]any)
+		script, _ := step["run"].(string)
+		if step["name"] == "Validate and assemble exact reviewed inputs" {
+			assemble, assembleScript = index, script
+		}
+		if strings.Contains(script, "--write") && firstWrite == -1 {
+			firstWrite = index
+		}
+	}
+	if assemble == -1 {
+		t.Fatal("publish job has no assemble step")
+	}
+	if firstWrite == -1 {
+		t.Fatal("publish job has no release write step")
+	}
+	if assemble > gate || gate > firstWrite {
+		t.Fatalf("steps must run as assemble (%d), availability (%d), first release write (%d)", assemble, gate, firstWrite)
+	}
+	if !strings.Contains(assembleScript, `>> "$GITHUB_ENV"`) {
+		t.Fatal("assemble step must export its paths through GITHUB_ENV")
+	}
+	for _, name := range []string{"UMBRELLA_MANIFEST", "UMBRELLA_INVENTORIES"} {
+		if !strings.Contains(assembleScript, name+"=") {
+			t.Fatalf("assemble step must export %s for the availability step", name)
+		}
+	}
+}
+
+func TestUmbrellaPublisherAvailabilityModes(t *testing.T) {
+	workflow, _ := readPublishUmbrellaWorkflow(t)
+	_, _, gateStep := availabilityGateStep(t, workflow)
+	// The stub prints its arguments as the report and exits with STUB_EXIT,
+	// as the real command exits only after it has written the report.
+	runnerTemp := t.TempDir()
+	stub := "#!/usr/bin/env bash\necho \"report: $*\"\nexit \"${STUB_EXIT:-0}\"\n"
+	if err := os.WriteFile(filepath.Join(runnerTemp, "docs-version-sync"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := gateStep["run"].(string)
+	runGate := func(mode, stubExit string) (string, error) {
+		t.Helper()
+		summary := filepath.Join(t.TempDir(), "summary.md")
+		command := exec.Command("bash", "-c", script)
+		command.Env = append(os.Environ(),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_STEP_SUMMARY="+summary,
+			"RELEASE_MODE="+mode,
+			"UMBRELLA_MANIFEST=manifest.json",
+			"UMBRELLA_INVENTORIES=inventories",
+			"STUB_EXIT="+stubExit,
+		)
+		output, err := command.CombinedOutput()
+		written, readErr := os.ReadFile(summary)
+		if readErr != nil {
+			t.Fatalf("mode %s: no job summary: %v\n%s", mode, readErr, output)
+		}
+		return string(written), err
+	}
+	invocation := func(mode string) string {
+		return "report: umbrella availability --manifest manifest.json --inventories inventories --mode " + mode
+	}
+	for _, check := range []struct{ mode, want string }{
+		{"validate", invocation("report")},
+		{"draft", invocation("report")},
+		{"promote", invocation("enforce")},
+	} {
+		summary, err := runGate(check.mode, "0")
+		if err != nil || !strings.Contains(summary, check.want) {
+			t.Fatalf("mode %s: summary %q, err %v; want %q", check.mode, summary, err, check.want)
+		}
+	}
+	// A failed enforce check fails the step and still leaves the report in
+	// the summary, so the release owner sees which artifacts block promotion.
+	summary, err := runGate("promote", "1")
+	if err == nil || !strings.Contains(summary, invocation("enforce")) {
+		t.Fatalf("failed enforce: summary %q, err %v", summary, err)
 	}
 }
