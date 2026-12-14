@@ -208,8 +208,10 @@ impl TunnelServerApp {
     }
 }
 
-pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogError>(
-    retained: Retained,
+/// Serves the bidirectional streams of `connection` until `shutdown` or until
+/// the connection ends, then returns once the streams it accepted finish, so a
+/// caller can keep the tunnel open until then.
+pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
     app: TunnelServerApp,
     connection: quinn::Connection,
     shutdown: CancellationToken,
@@ -217,26 +219,34 @@ pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogErro
     handler: Handler,
     log_error: LogError,
 ) where
-    Retained: Send + 'static,
     Handler:
         Fn(quinn::SendStream, quinn::RecvStream, TunnelServerApp) -> HandlerFuture + Send + 'static,
     HandlerFuture: Future<Output = Result<()>> + Send + 'static,
     LogError: Fn(anyhow::Error) + Copy + Send + 'static,
 {
-    let _retained = retained;
+    let accepted = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
                 let future = handler(send, recv, app.clone());
-                stream_tracker.spawn(async move {
+                stream_tracker.spawn(accepted.track_future(async move {
                     let Err(error) = future.await else { return };
                     log_error(error);
-                });
+                }));
             }
         }
     }
+    accepted.close();
+    accepted.wait().await;
+}
+
+/// Keeps `connection` open up to `linger` or until the peer closes it. A relay
+/// in front of the router acknowledges response bytes before it passes them on
+/// and drops them when the tunnel closes.
+pub(super) async fn linger_until_peer_closes(connection: &quinn::Connection, linger: Duration) {
+    let _ = tokio::time::timeout(linger, connection.closed()).await;
 }
 
 macro_rules! emit_at_info_or_debug {

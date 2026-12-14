@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use bytes::Buf;
 use reqwest::header::HeaderMap;
@@ -20,7 +22,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::core::{
     ResponseBodyEventSink, TunnelRequestParts, TunnelRequestTransport, TunnelServerApp,
-    extend_body_from_buf, forward_tunnel_request, next_body_len, request_body_buffer,
+    extend_body_from_buf, forward_tunnel_request, linger_until_peer_closes, next_body_len,
+    request_body_buffer,
 };
 
 pub(super) async fn handle_h3_connection(
@@ -30,32 +33,38 @@ pub(super) async fn handle_h3_connection(
     app: TunnelServerApp,
 ) -> Result<()> {
     let connection = incoming.await.context("accept quic connection failed")?;
-    handle_h3_established_connection(connection, shutdown, task_tracker, app).await
+    // A direct tunnel closes its endpoint at shutdown, so it has no close linger.
+    handle_h3_established_connection(connection, shutdown, task_tracker, Duration::ZERO, app).await
 }
 
+/// Serves h3 requests until `shutdown` or until the connection ends. Dropping
+/// the h3 connection closes it, so it stays open until the requests already
+/// accepted finish and then for up to `close_linger`.
 pub(super) async fn handle_h3_established_connection(
     connection: quinn::Connection,
     shutdown: CancellationToken,
     task_tracker: TaskTracker,
+    close_linger: Duration,
     app: TunnelServerApp,
 ) -> Result<()> {
     let mut h3_connection = h3::server::builder()
-        .build(h3_quinn::Connection::new(connection))
+        .build(h3_quinn::Connection::new(connection.clone()))
         .await
         .map_err(h3_error)
         .context("create h3 server connection")?;
+    let accepted = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            accepted = h3_connection.accept() => {
-                match accepted {
+            request = h3_connection.accept() => {
+                match request {
                     Ok(Some(resolver)) => {
                         let app = app.clone();
-                        task_tracker.spawn(async move {
+                        task_tracker.spawn(accepted.track_future(async move {
                             if let Err(error) = handle_h3_request(resolver, &app).await {
                                 tracing::warn!(error = %error, "h3 tunnel request failed");
                             }
-                        });
+                        }));
                     }
                     Ok(None) => break,
                     Err(error) if error.is_h3_no_error() => break,
@@ -64,6 +73,9 @@ pub(super) async fn handle_h3_established_connection(
             }
         }
     }
+    accepted.close();
+    accepted.wait().await;
+    linger_until_peer_closes(&connection, close_linger).await;
     Ok(())
 }
 

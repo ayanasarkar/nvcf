@@ -37,7 +37,6 @@ pub(super) async fn handle_raw_quic_connection(
 ) -> Result<()> {
     let connection = incoming.await.context("accept quic connection failed")?;
     serve_bidi_streams(
-        (),
         app,
         connection,
         shutdown,

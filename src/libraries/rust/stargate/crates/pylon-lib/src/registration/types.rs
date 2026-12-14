@@ -53,7 +53,9 @@ pub struct InferenceServerRegistrationConfig {
     pub tunnel_protocol: TunnelTransportProtocol,
     pub auth_token_provider: Option<Arc<AuthTokenProvider>>,
     /// Longest shutdown wait, counted from SIGTERM. It covers the accept
-    /// window, the in-flight drain, and the final tunnel wait.
+    /// window, the in-flight drain, and the final tunnel wait. It also bounds
+    /// the same drain of a router that leaves the topology, counted from when
+    /// it left.
     pub shutdown_drain_timeout: Duration,
 }
 

@@ -16,8 +16,8 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::common::sse::{
@@ -26,7 +26,8 @@ use crate::common::sse::{
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_and_lb,
     make_stargate_runtime_with_reverse_and_registration_idle_timeout,
-    make_stargate_runtime_with_reverse_registration_relay, reverse_registration_config,
+    make_stargate_runtime_with_reverse_registration_relay,
+    make_stargate_runtime_with_shared_discovery_and_reverse, reverse_registration_config,
     start_dummy_backend, wait_for_inference_server_ids, wait_for_routing, wait_for_unroutable,
     wait_until, with_proxy_headers,
 };
@@ -41,14 +42,16 @@ use prometheus::{Encoder, TextEncoder};
 use pylon_lib::{
     InferenceServerRegistrationClient, InferenceServerRegistrationConfig, PylonMetrics,
     PylonRuntimeState, ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError,
-    start_reverse_quic_tunnel,
+    TunnelTransportProtocol, start_reverse_quic_tunnel,
 };
 use stargate::runtime::{StargateHandle, StargateRuntime};
 use stargate_proto::pb::InferenceServerStatus;
+use stargate_proto::pb::StargateInfo;
 use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
 use stargate_proto::pb::{
     InferenceServerAck, InferenceServerModelRegistration, InferenceServerRegistration, ModelStats,
 };
+use stargate_runtime::TASK_SHUTDOWN_TIMEOUT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -98,6 +101,36 @@ impl ReverseStargate {
         reverse_addr: SocketAddr,
         (grpc_addr, http_addr, runtime): (SocketAddr, SocketAddr, StargateRuntime),
     ) -> Self {
+        let handle = runtime.start().await.expect("stargate failed to start");
+        Self {
+            reverse_addr,
+            grpc_addr,
+            http_addr,
+            handle,
+        }
+    }
+
+    /// Starts a router whose WatchStargates snapshots list every router in
+    /// `peers`, so a test can drop a router from a Pylon's topology.
+    async fn start_shared(id: &str, peers: Arc<Mutex<Vec<StargateInfo>>>) -> Self {
+        Self::start_shared_with_protocol(id, peers, TunnelTransportProtocol::RawQuic).await
+    }
+
+    async fn start_shared_with_protocol(
+        id: &str,
+        peers: Arc<Mutex<Vec<StargateInfo>>>,
+        tunnel_protocol: TunnelTransportProtocol,
+    ) -> Self {
+        init_crypto();
+        let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
+        let (grpc_addr, http_addr, runtime) =
+            make_stargate_runtime_with_shared_discovery_and_reverse(
+                id,
+                peers,
+                reverse_addr,
+                Some(reverse_socket),
+                tunnel_protocol,
+            );
         let handle = runtime.start().await.expect("stargate failed to start");
         Self {
             reverse_addr,
@@ -1205,6 +1238,60 @@ async fn start_mid_stream_held_backend(model: &str) -> MidStreamHeldBackend {
     MidStreamHeldBackend { addr, release }
 }
 
+/// A streaming request that a `MidStreamHeldBackend` holds after its first
+/// chunk.
+struct HeldStream {
+    response: reqwest::Response,
+    body: String,
+}
+
+impl HeldStream {
+    /// Sends a "hold" request through `stargate` and reads until the backend
+    /// holds the stream.
+    async fn open(stargate: &ReverseStargate, model: &str, request_id: &str) -> Self {
+        let mut response = stargate
+            .post_json(
+                "/v1/chat/completions",
+                model,
+                request_id,
+                &serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hold"}],
+                    "stream": true,
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = String::new();
+        tokio::time::timeout(ROUTING_TIMEOUT, async {
+            while !body.contains("before stall") {
+                let chunk = response
+                    .chunk()
+                    .await
+                    .expect("live stream read failed")
+                    .expect("live stream ended before its first chunk");
+                body.push_str(std::str::from_utf8(&chunk).expect("live stream should be UTF-8"));
+            }
+        })
+        .await
+        .expect("first live chunk should arrive within 10s");
+        Self { response, body }
+    }
+
+    /// Releases the backend and checks that the stream finishes intact.
+    async fn finish(self, backend: &MidStreamHeldBackend) {
+        let Self { response, mut body } = self;
+        backend.release.notify_one();
+        body.push_str(&response.text().await.expect("live stream should finish"));
+        let events = parse_sse_events(&body).expect("live stream should be valid SSE");
+        assert_sse_done(&events);
+        assert_eq!(
+            chat_completion_contents(&events),
+            vec!["before stall", " after stall"]
+        );
+    }
+}
+
 fn registration_stream_connected(metrics: &PylonMetrics) -> Option<bool> {
     let text = metrics.gather_text().expect("pylon metrics should encode");
     text.lines()
@@ -1235,32 +1322,7 @@ async fn reverse_registration_stall_keeps_live_stream_and_reregisters() {
         .expect("reverse backend should register");
     stargate.wait_for_routing("rt-stall-model").await;
 
-    let mut live = stargate
-        .post_json(
-            "/v1/chat/completions",
-            "rt-stall-model",
-            "req-rt-stall-live",
-            &serde_json::json!({
-                "model": "rt-stall-model",
-                "messages": [{"role": "user", "content": "hold"}],
-                "stream": true,
-            }),
-        )
-        .await;
-    assert_eq!(live.status(), StatusCode::OK);
-    let mut body = String::new();
-    tokio::time::timeout(ROUTING_TIMEOUT, async {
-        while !body.contains("before stall") {
-            let chunk = live
-                .chunk()
-                .await
-                .expect("live stream read failed")
-                .expect("live stream ended before its first chunk");
-            body.push_str(std::str::from_utf8(&chunk).expect("live stream should be UTF-8"));
-        }
-    })
-    .await
-    .expect("first live chunk should arrive within 10s");
+    let live = HeldStream::open(&stargate, "rt-stall-model", "req-rt-stall-live").await;
 
     relay.set_stalled(true);
     tokio::time::sleep(2 * IDLE_TIMEOUT).await;
@@ -1289,19 +1351,192 @@ async fn reverse_registration_stall_keeps_live_stream_and_reregisters() {
         )
         .await;
     }
-    backend.release.notify_one();
-
-    body.push_str(&live.text().await.expect("live stream should finish"));
-    let events = parse_sse_events(&body).expect("live stream should be valid SSE");
-    assert_sse_done(&events);
-    assert_eq!(
-        chat_completion_contents(&events),
-        vec!["before stall", " after stall"]
-    );
+    live.finish(&backend).await;
     stargate.wait_for_routing("rt-stall-model").await;
 
     reg_client.stop();
     stargate.shutdown().await;
+}
+
+const RETIRE_MODEL: &str = "rt-retire-model";
+
+/// Two routers that list each other, and a Pylon seeded with only `staying`
+/// that finds `leaving` through the watch. A stream is held open on `leaving`.
+struct RetiringRouter {
+    peers: Arc<Mutex<Vec<StargateInfo>>>,
+    leaving_id: String,
+    leaving: ReverseStargate,
+    staying: ReverseStargate,
+    backend: MidStreamHeldBackend,
+    reg_client: InferenceServerRegistrationClient,
+    live: HeldStream,
+}
+
+impl RetiringRouter {
+    async fn start(name: &str) -> Self {
+        Self::start_with_protocol(name, TunnelTransportProtocol::RawQuic).await
+    }
+
+    async fn start_with_protocol(name: &str, tunnel_protocol: TunnelTransportProtocol) -> Self {
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let leaving_id = format!("test-sg-{name}-leaving");
+        let leaving = ReverseStargate::start_shared_with_protocol(
+            &leaving_id,
+            peers.clone(),
+            tunnel_protocol,
+        )
+        .await;
+        let staying = ReverseStargate::start_shared_with_protocol(
+            &format!("test-sg-{name}-staying"),
+            peers.clone(),
+            tunnel_protocol,
+        )
+        .await;
+        let backend = start_mid_stream_held_backend(RETIRE_MODEL).await;
+        let mut reg_client = InferenceServerRegistrationClient::default();
+        reg_client
+            .start(InferenceServerRegistrationConfig {
+                tunnel_protocol,
+                ..reverse_backend_registration(
+                    staying.grpc_addr,
+                    &format!("{name}-inst"),
+                    backend.addr,
+                    RETIRE_MODEL,
+                )
+            })
+            .expect("registration client should start");
+        leaving.wait_for_routing(RETIRE_MODEL).await;
+        staying.wait_for_routing(RETIRE_MODEL).await;
+        let live = HeldStream::open(&leaving, RETIRE_MODEL, &format!("req-{name}-live")).await;
+        Self {
+            peers,
+            leaving_id,
+            leaving,
+            staying,
+            backend,
+            reg_client,
+            live,
+        }
+    }
+
+    /// Drops `leaving` from the topology and returns once it stops routing,
+    /// which is when Pylon has closed that registration.
+    async fn retire_leaving(&self) -> tokio::time::Instant {
+        self.peers
+            .lock()
+            .unwrap()
+            .retain(|router| router.stargate_id != self.leaving_id);
+        wait_for_unroutable(self.leaving.http_addr, RETIRE_MODEL, ROUTING_TIMEOUT).await;
+        tokio::time::Instant::now()
+    }
+}
+
+/// A router that leaves Pylon's topology, for example when it turns unready,
+/// loses the registration. While a stream on its tunnel drains, Pylon still
+/// registers with a router that joins, and the stream finishes.
+#[tokio::test]
+async fn retired_router_drains_while_pylon_follows_the_topology() {
+    let mut fixture = RetiringRouter::start("rt-retire").await;
+    let retired_at = fixture.retire_leaving().await;
+
+    let joining =
+        ReverseStargate::start_shared("test-sg-rt-retire-joining", fixture.peers.clone()).await;
+    joining.wait_for_routing(RETIRE_MODEL).await;
+    assert!(
+        retired_at.elapsed() < TASK_SHUTDOWN_TIMEOUT - Duration::from_secs(1),
+        "Pylon should register with a joining router while a retired one drains, \
+         not after waiting on it: took {:?}",
+        retired_at.elapsed()
+    );
+
+    tokio::time::sleep_until(retired_at + TASK_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+    fixture.live.finish(&fixture.backend).await;
+
+    fixture.reg_client.stop();
+    joining.shutdown().await;
+    fixture.leaving.shutdown().await;
+    fixture.staying.shutdown().await;
+}
+
+/// Pylon's shutdown waits for a retired router whose tunnel is still draining.
+#[tokio::test]
+async fn pylon_shutdown_waits_for_retired_router_drain() {
+    let fixture = RetiringRouter::start("rt-retire-stop").await;
+    let retired_at = fixture.retire_leaving().await;
+    // Pylon used to stop tracking a retired router's drain after 5 s.
+    tokio::time::sleep_until(retired_at + TASK_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+
+    let RetiringRouter {
+        leaving,
+        staying,
+        backend,
+        mut reg_client,
+        live,
+        ..
+    } = fixture;
+    let shutdown = tokio::spawn(async move {
+        reg_client.shutdown().await;
+    });
+    // Nothing runs on the staying router's tunnel, so its own drain takes
+    // about 3 s: the 2 s accept window and the 1 s close linger.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "Pylon's shutdown should wait for the retired router's stream"
+    );
+
+    live.finish(&backend).await;
+    tokio::time::timeout(ROUTING_TIMEOUT, shutdown)
+        .await
+        .expect("Pylon should shut down once the retired router's stream finishes")
+        .expect("shutdown task should not panic");
+    leaving.shutdown().await;
+    staying.shutdown().await;
+}
+
+/// Over HTTP/3 and WebTransport, both drains keep a stream that runs past the
+/// 2 s accept window: the drain of a router that leaves the topology, and
+/// Pylon's own shutdown. HTTP/3 used to close the tunnel when the accept window
+/// ended, and WebTransport as soon as its last stream finished, which cut the
+/// end of that stream.
+#[tokio::test]
+async fn http3_and_webtransport_drains_keep_streams_past_the_accept_window() {
+    const PAST_ACCEPT_WINDOW: Duration = Duration::from_secs(4);
+    for protocol in [
+        TunnelTransportProtocol::Http3,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        let name = format!("rt-drain-{protocol:?}").to_lowercase();
+        let fixture = RetiringRouter::start_with_protocol(&name, protocol).await;
+        let retired_at = fixture.retire_leaving().await;
+        tokio::time::sleep_until(retired_at + PAST_ACCEPT_WINDOW).await;
+        let RetiringRouter {
+            leaving,
+            staying,
+            backend,
+            mut reg_client,
+            live,
+            ..
+        } = fixture;
+        live.finish(&backend).await;
+
+        let live = HeldStream::open(&staying, RETIRE_MODEL, &format!("req-{name}-stop")).await;
+        let shutdown = tokio::spawn(async move {
+            reg_client.shutdown().await;
+        });
+        tokio::time::sleep(PAST_ACCEPT_WINDOW).await;
+        assert!(
+            !shutdown.is_finished(),
+            "{protocol:?}: Pylon's shutdown should wait for the stream"
+        );
+        live.finish(&backend).await;
+        tokio::time::timeout(ROUTING_TIMEOUT, shutdown)
+            .await
+            .expect("Pylon should shut down once the stream finishes")
+            .expect("shutdown task should not panic");
+        leaving.shutdown().await;
+        staying.shutdown().await;
+    }
 }
 
 /// Chat backend that, once `hold` is set, reports each request on `entered`

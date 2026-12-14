@@ -938,9 +938,11 @@ pub fn make_stargate_runtime_with_shared_discovery_and_reverse(
     peers: Arc<Mutex<Vec<StargateInfo>>>,
     reverse_addr: SocketAddr,
     reverse_socket: Option<std::net::UdpSocket>,
+    tunnel_protocol: TunnelTransportProtocol,
 ) -> (SocketAddr, SocketAddr, StargateRuntime) {
     let mut config = base_ephemeral_config(id);
     config.dns_poll_interval = Duration::from_secs(1);
+    config.proxy_transport.quic.tunnel_protocol = tunnel_protocol;
     let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
     build_test_runtime(
         id,

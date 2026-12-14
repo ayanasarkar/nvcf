@@ -100,13 +100,15 @@ impl OwnedTask {
         result
     }
 
-    pub async fn shutdown(mut self, timeout: Duration) {
+    /// Cancels the task, waits up to `timeout` for it to stop, then aborts it.
+    /// Returns whether it stopped before the timeout.
+    pub async fn shutdown(mut self, timeout: Duration) -> bool {
         self.stop.cancel();
         let Some(handle) = self.handle.as_mut() else {
-            return;
+            return true;
         };
-        let result = match tokio::time::timeout(timeout, &mut *handle).await {
-            Ok(result) => result,
+        let (result, stopped) = match tokio::time::timeout(timeout, &mut *handle).await {
+            Ok(result) => (result, true),
             Err(_) => {
                 tracing::warn!(
                     task = self.name,
@@ -114,11 +116,12 @@ impl OwnedTask {
                     "task did not stop before shutdown timeout"
                 );
                 handle.abort();
-                handle.await
+                (handle.await, false)
             }
         };
         self.handle = None;
         finish_joined_task(self.name, result);
+        stopped
     }
 
     pub async fn shutdown_all(tasks: Vec<Self>, timeout: Duration) {
@@ -219,6 +222,18 @@ mod tests {
         }
 
         expect_signal(dropped, "cancelling shutdown should abort the owned task").await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_whether_the_task_stopped_before_the_timeout() {
+        let cooperative = OwnedTask::spawn("cooperative task", |stop| async move {
+            stop.cancelled().await;
+        });
+        assert!(cooperative.shutdown(TEST_TIMEOUT).await);
+
+        let (stuck, dropped) = pending_task("task that ignores cancellation", None).await;
+        assert!(!stuck.shutdown(Duration::from_millis(10)).await);
+        expect_signal(dropped, "a timed-out shutdown should abort the task").await;
     }
 
     #[tokio::test]
