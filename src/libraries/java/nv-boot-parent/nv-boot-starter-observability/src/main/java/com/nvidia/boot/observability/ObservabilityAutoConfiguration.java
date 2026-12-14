@@ -17,6 +17,7 @@
 
 package com.nvidia.boot.observability;
 
+import com.nvidia.boot.observability.metrics.LogbackMetricsRefreshConfiguration;
 import com.nvidia.boot.observability.metrics.MetricsConfiguration;
 import com.nvidia.boot.observability.tracing.client.OtelBlockingClientTracingConfiguration;
 import com.nvidia.boot.observability.tracing.server.OtelReactiveTracingConfiguration;
@@ -37,6 +38,7 @@ import org.springframework.context.annotation.Import;
 @AutoConfiguration
 @Import({
     MetricsConfiguration.class,
+    LogbackMetricsRefreshConfiguration.class,
     OtelTracingConfiguration.class,
     OtelServletTracingConfiguration.class,
     OtelBlockingClientTracingConfiguration.class,
