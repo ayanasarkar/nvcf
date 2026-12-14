@@ -38,6 +38,7 @@ fn crate_root_exports_registration_public_api() {
         inference_server_url: "quic://127.0.0.1:8443".to_string(),
         min_update_interval: Duration::from_secs(1),
         stats_update_coalesce: Duration::from_millis(10),
+        watch_idle_timeout: Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT),
         reverse_tunnel: false,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,

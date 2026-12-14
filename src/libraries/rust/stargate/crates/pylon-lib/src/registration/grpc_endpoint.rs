@@ -20,7 +20,7 @@ use rustls::{CertificateError as RustlsCertificateError, Error as RustlsError};
 use stargate_protocol::parse_explicit_http_uri;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
-use super::normalize_addr;
+use super::{GRPC_CONNECT_TIMEOUT, normalize_addr};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct StargateGrpcEndpoint {
@@ -118,7 +118,7 @@ impl StargateGrpcEndpoint {
         if let Some(origin) = origin {
             endpoint = endpoint.origin(origin);
         }
-        Ok(endpoint)
+        Ok(endpoint.connect_timeout(GRPC_CONNECT_TIMEOUT))
     }
 }
 

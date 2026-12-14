@@ -25,7 +25,7 @@ use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
 use crate::drain::{DrainRecorder, DrainSummary};
 use crate::stats::StartupReadiness;
 
-use super::discovery::run_watch_stargate_discovery;
+use super::discovery::{WatchDiscoveryConfig, run_watch_stargate_discovery};
 use super::grpc_endpoint::StargateGrpcEndpoint;
 use super::router_stream::run_router_registration_stream;
 use super::topology::RegistrationRouterTopology;
@@ -41,14 +41,14 @@ async fn run_registration_session(
     let (router_topology_tx, router_topology_rx) =
         watch::channel(RegistrationRouterTopology::default());
     let watch_seeds = config.watch_seeds.clone();
-    let grpc_tls_ca_cert_pem = config.grpc_tls_ca_cert_pem.clone();
+    let watch_config = WatchDiscoveryConfig {
+        cluster_id: config.cluster_id.clone(),
+        grpc_tls_ca_cert_pem: config.grpc_tls_ca_cert_pem.clone(),
+        idle_timeout: config.watch_idle_timeout,
+        metrics: config.forwarding.metrics.clone(),
+    };
     let watch_task = OwnedTask::spawn_child("watch stargate discovery", &stop, move |watch_stop| {
-        run_watch_stargate_discovery(
-            watch_seeds,
-            grpc_tls_ca_cert_pem,
-            router_topology_tx,
-            watch_stop,
-        )
+        run_watch_stargate_discovery(watch_seeds, watch_config, router_topology_tx, watch_stop)
     });
 
     let registration_task =

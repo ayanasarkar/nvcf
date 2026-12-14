@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::Stream;
@@ -31,7 +31,7 @@ use stargate_proto::pb::{
 use stargate_protocol::TunnelTransportProtocol;
 use stargate_runtime::OwnedTask;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -387,6 +387,7 @@ pub(super) fn test_registration_config() -> InferenceServerRegistrationConfig {
         },
         min_update_interval: Duration::from_secs(2),
         stats_update_coalesce: Duration::from_millis(10),
+        watch_idle_timeout: Some(crate::DEFAULT_WATCH_IDLE_TIMEOUT),
         reverse_tunnel: false,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,
@@ -1185,7 +1186,10 @@ async fn watch_tls_failure_event(
     let _default_guard = tracing::dispatcher::set_default(&dispatch);
     let watch_task = tokio::spawn(run_watch_stargate_discovery(
         vec![server.dial_url.clone()],
-        Some(ca_cert_pem),
+        WatchDiscoveryConfig {
+            grpc_tls_ca_cert_pem: Some(ca_cert_pem),
+            ..WatchDiscoveryConfig::default()
+        },
         topology_tx,
         stop.clone(),
     ));
@@ -1304,7 +1308,10 @@ async fn watch_discovery_accepts_a_trusted_ca_and_matching_san_without_failure_l
     let _default_guard = tracing::dispatcher::set_default(&dispatch);
     let watch_task = tokio::spawn(run_watch_stargate_discovery(
         vec![server.dial_url.clone()],
-        Some(ca.pem()),
+        WatchDiscoveryConfig {
+            grpc_tls_ca_cert_pem: Some(ca.pem()),
+            ..WatchDiscoveryConfig::default()
+        },
         topology_tx,
         stop.clone(),
     ));
@@ -1358,6 +1365,7 @@ async fn watch_discovery_logs_certificate_san_mismatch_and_remains_fail_closed()
 fn watch_response_separates_registration_routers_from_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![stargate_info(
                 "stargate-0",
@@ -1385,6 +1393,7 @@ fn watch_response_separates_registration_routers_from_recursive_seeds() {
 fn watch_response_rejects_non_uri_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![],
             watch_stargate_urls: vec![
@@ -1482,7 +1491,7 @@ async fn watch_endpoint_and_registration_sends_wake_on_cancellation() {
     let update = WatchEndpointUpdate {
         watch_url: "seed-a".to_string(),
         generation: 1,
-        snapshot: None,
+        snapshot: WatchEndpointSnapshot::default(),
     };
     updates_tx
         .send(update)
@@ -1494,7 +1503,7 @@ async fn watch_endpoint_and_registration_sends_wake_on_cancellation() {
             WatchEndpointUpdate {
                 watch_url: "seed-a".to_string(),
                 generation: 2,
-                snapshot: None,
+                snapshot: WatchEndpointSnapshot::default(),
             },
             &task_stop,
         )
@@ -1634,6 +1643,367 @@ async fn stop_watched_endpoint_signals_and_awaits_task() {
     stop_watched_endpoint(endpoint).await;
 
     exited_rx.await.expect("watched endpoint task should exit");
+}
+
+/// How a scripted watch call ends after its snapshots.
+#[derive(Clone, Copy)]
+enum ScriptedWatchEnd {
+    /// The stream stays open and sends nothing more.
+    Silent,
+    Close,
+    Fail,
+}
+
+/// One scripted `WatchStargates` call.
+struct ScriptedWatch {
+    /// Holds the response until notified.
+    gate: Option<Arc<Notify>>,
+    /// Snapshots to send, each after its delay.
+    snapshots: Vec<(Duration, WatchStargatesResponse)>,
+    end: ScriptedWatchEnd,
+}
+
+impl ScriptedWatch {
+    fn sends(snapshots: Vec<WatchStargatesResponse>, end: ScriptedWatchEnd) -> Self {
+        Self {
+            gate: None,
+            snapshots: snapshots
+                .into_iter()
+                .map(|snapshot| (Duration::ZERO, snapshot))
+                .collect(),
+            end,
+        }
+    }
+
+    fn gated(gate: &Arc<Notify>, snapshots: Vec<WatchStargatesResponse>) -> Self {
+        Self {
+            gate: Some(Arc::clone(gate)),
+            ..Self::sends(snapshots, ScriptedWatchEnd::Silent)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedWatchService {
+    calls: Arc<Mutex<VecDeque<ScriptedWatch>>>,
+    call_events: mpsc::UnboundedSender<()>,
+}
+
+#[tonic::async_trait]
+impl StargateControlPlane for ScriptedWatchService {
+    type WatchStargatesStream = TestWatchStream;
+    type RegisterInferenceServerStream = TestRegistrationStream;
+
+    async fn watch_stargates(
+        &self,
+        _request: Request<WatchStargatesRequest>,
+    ) -> Result<Response<Self::WatchStargatesStream>, Status> {
+        let call = self
+            .calls
+            .lock()
+            .expect("watch script lock should not be poisoned")
+            .pop_front();
+        let _ = self.call_events.send(());
+        // A call past the end of the script never answers.
+        let Some(call) = call else {
+            return std::future::pending().await;
+        };
+        if let Some(gate) = call.gate {
+            gate.notified().await;
+        }
+        Ok(Response::new(Box::pin(async_stream::stream! {
+            for (delay, snapshot) in call.snapshots {
+                tokio::time::sleep(delay).await;
+                yield Ok(snapshot);
+            }
+            match call.end {
+                ScriptedWatchEnd::Silent => std::future::pending::<()>().await,
+                ScriptedWatchEnd::Close => {}
+                ScriptedWatchEnd::Fail => yield Err(Status::unavailable("watch failed")),
+            }
+        })))
+    }
+
+    async fn register_inference_server(
+        &self,
+        _request: Request<tonic::Streaming<InferenceServerRegistration>>,
+    ) -> Result<Response<Self::RegisterInferenceServerStream>, Status> {
+        Err(Status::unimplemented("discovery tests do not register"))
+    }
+}
+
+struct ScriptedWatchServer {
+    url: String,
+    calls: mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedWatchServer {
+    async fn spawn(calls: Vec<ScriptedWatch>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("watch server should bind");
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .expect("watch server address should resolve")
+        );
+        let (call_events, calls_rx) = mpsc::unbounded_channel();
+        let service = ScriptedWatchService {
+            calls: Arc::new(Mutex::new(calls.into())),
+            call_events,
+        };
+        let incoming = async_stream::stream! {
+            loop {
+                yield listener.accept().await.map(|(stream, _)| stream);
+            }
+        };
+        let task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(StargateControlPlaneServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("watch server should serve");
+        });
+        Self {
+            url,
+            calls: calls_rx,
+            task,
+        }
+    }
+
+    async fn next_call(&mut self) {
+        tokio::time::timeout(TEST_WAIT, self.calls.recv())
+            .await
+            .expect("watch call should arrive")
+            .expect("watch call channel should remain open");
+    }
+
+    async fn shutdown(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+struct DiscoveryRun {
+    topology: watch::Receiver<RegistrationRouterTopology>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DiscoveryRun {
+    fn start(
+        seed: &str,
+        idle_timeout: Option<Duration>,
+        metrics: Option<Arc<PylonMetrics>>,
+    ) -> Self {
+        let (topology_tx, topology) = watch::channel(RegistrationRouterTopology::default());
+        let stop = CancellationToken::new();
+        let config = WatchDiscoveryConfig {
+            idle_timeout,
+            metrics,
+            ..WatchDiscoveryConfig::default()
+        };
+        let task = tokio::spawn(run_watch_stargate_discovery(
+            vec![seed.to_string()],
+            config,
+            topology_tx,
+            stop.clone(),
+        ));
+        Self {
+            topology,
+            stop,
+            task,
+        }
+    }
+
+    async fn wait_for_routers(&mut self, routers: &[&str]) {
+        let expected = router_set(routers);
+        tokio::time::timeout(
+            TEST_WAIT,
+            self.topology
+                .wait_for(|topology| topology.published_routers() == Some(&expected)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("routers {routers:?} should be published"))
+        .expect("topology sender should remain open");
+    }
+
+    fn assert_routers(&self, routers: &[&str], context: &str) {
+        assert_eq!(
+            self.topology.borrow().published_routers(),
+            Some(&router_set(routers)),
+            "{context}"
+        );
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        tokio::time::timeout(TEST_WAIT, self.task)
+            .await
+            .expect("discovery should stop")
+            .expect("discovery should not panic");
+    }
+}
+
+fn router_set(routers: &[&str]) -> BTreeSet<StargateGrpcEndpoint> {
+    routers.iter().map(|router| grpc_endpoint(router)).collect()
+}
+
+fn watch_response(routers: &[&str], watch_urls: &[&str]) -> WatchStargatesResponse {
+    WatchStargatesResponse {
+        stargates: routers
+            .iter()
+            .map(|router| stargate_info(router, router, ""))
+            .collect(),
+        watch_stargate_urls: watch_urls.iter().map(|url| (*url).to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() {
+    // Heartbeats every 200 ms for 2 s keep a 1 s idle timeout from firing.
+    // Then the watch goes silent without closing.
+    let heartbeats = (0..11)
+        .map(|beat| {
+            let delay = if beat == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(200)
+            };
+            (delay, watch_response(&["router-1:50071"], &[]))
+        })
+        .collect();
+    let reconnect = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch {
+            gate: None,
+            snapshots: heartbeats,
+            end: ScriptedWatchEnd::Silent,
+        },
+        ScriptedWatch::gated(&reconnect, vec![watch_response(&["router-2:50071"], &[])]),
+    ])
+    .await;
+    let metrics = PylonMetrics::new().expect("metrics should build");
+    let mut discovery = DiscoveryRun::start(
+        &server.url,
+        Some(Duration::from_secs(1)),
+        Some(Arc::clone(&metrics)),
+    );
+
+    server.next_call().await;
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+    // The reconnect waits for the heartbeats to stop, the idle timeout, and
+    // the 1 s retry delay: about 4 s after the first call. A deadline that
+    // snapshots never restart would reconnect at about 2 s.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), server.calls.recv())
+            .await
+            .is_err(),
+        "heartbeats should keep the watch open"
+    );
+    server.next_call().await;
+    discovery.assert_routers(
+        &["router-1:50071"],
+        "a timed-out watch should keep its routers until the new watch sends a snapshot",
+    );
+    // Release within the idle timeout so the reconnect does not time out too.
+    reconnect.notify_one();
+    discovery.wait_for_routers(&["router-2:50071"]).await;
+    assert_metrics(&metrics, &["pylon_watch_stargates_timeouts_total 1"]);
+
+    discovery.stop().await;
+    server.shutdown().await;
+}
+
+#[test]
+fn watch_idle_timeout_too_large_for_an_instant_waits_without_a_bound() {
+    assert_eq!(watch_deadline(Some(Duration::MAX)), None);
+}
+
+#[tokio::test]
+async fn watch_open_that_never_answers_times_out_and_reconnects() {
+    let never = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch::gated(&never, Vec::new()),
+        ScriptedWatch::sends(
+            vec![watch_response(&["router-1:50071"], &[])],
+            ScriptedWatchEnd::Silent,
+        ),
+    ])
+    .await;
+    let mut discovery = DiscoveryRun::start(&server.url, Some(Duration::from_secs(1)), None);
+
+    server.next_call().await;
+    server.next_call().await;
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+
+    discovery.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn seed_watch_failure_keeps_remote_watches_and_their_routers() {
+    let mut remote = ScriptedWatchServer::spawn(vec![ScriptedWatch::sends(
+        vec![watch_response(&["remote-router:50071"], &[])],
+        ScriptedWatchEnd::Silent,
+    )])
+    .await;
+    // The seed's reconnect runs past the end of its script, so it never
+    // answers and the test can check the kept state.
+    let mut seed = ScriptedWatchServer::spawn(vec![ScriptedWatch::sends(
+        vec![watch_response(&["seed-router:50071"], &[&remote.url])],
+        ScriptedWatchEnd::Fail,
+    )])
+    .await;
+    let mut discovery = DiscoveryRun::start(&seed.url, None, None);
+
+    discovery
+        .wait_for_routers(&["remote-router:50071", "seed-router:50071"])
+        .await;
+    remote.next_call().await;
+    seed.next_call().await;
+    seed.next_call().await;
+    discovery.assert_routers(
+        &["remote-router:50071", "seed-router:50071"],
+        "a failed seed watch should keep every region's routers while it reconnects",
+    );
+    assert!(
+        remote.calls.try_recv().is_err(),
+        "a failed seed watch should not restart the remote watch"
+    );
+
+    discovery.stop().await;
+    seed.shutdown().await;
+    remote.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_snapshot_after_a_reconnect_replaces_the_kept_routers() {
+    let reconnect = Arc::new(Notify::new());
+    let mut server = ScriptedWatchServer::spawn(vec![
+        ScriptedWatch::sends(
+            vec![watch_response(&["router-1:50071"], &[])],
+            ScriptedWatchEnd::Close,
+        ),
+        ScriptedWatch::gated(&reconnect, vec![watch_response(&[], &[])]),
+    ])
+    .await;
+    let mut discovery = DiscoveryRun::start(&server.url, None, None);
+
+    discovery.wait_for_routers(&["router-1:50071"]).await;
+    server.next_call().await;
+    server.next_call().await;
+    discovery.assert_routers(
+        &["router-1:50071"],
+        "an ended watch should keep its routers until the new watch sends a snapshot",
+    );
+    reconnect.notify_one();
+    discovery.wait_for_routers(&[]).await;
+
+    discovery.stop().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]

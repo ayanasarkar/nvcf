@@ -43,6 +43,9 @@ pub struct InferenceServerRegistrationConfig {
     pub min_update_interval: Duration,
     /// Minimum gap between updates triggered by stats or status changes.
     pub stats_update_coalesce: Duration,
+    /// Longest wait to open a Stargate discovery watch or to receive its next
+    /// snapshot before Pylon reconnects it. `None` waits without a bound.
+    pub watch_idle_timeout: Option<Duration>,
     pub reverse_tunnel: bool,
     pub tls_cert_pem: Option<Vec<u8>>,
     pub grpc_tls_ca_cert_pem: Option<Vec<u8>>,
@@ -63,6 +66,7 @@ pub(super) struct RegistrationSessionConfig {
     pub(super) forwarding: TunnelForwardingConfig,
     pub(super) min_update_interval: Duration,
     pub(super) stats_update_coalesce: Duration,
+    pub(super) watch_idle_timeout: Option<Duration>,
     pub(super) reverse_tunnel: bool,
     pub(super) tls_cert_pem: Option<Vec<u8>>,
     pub(super) grpc_tls_ca_cert_pem: Option<Vec<u8>>,
@@ -116,6 +120,7 @@ impl TryFrom<InferenceServerRegistrationConfig> for RegistrationSessionConfig {
             forwarding: config.forwarding,
             min_update_interval: config.min_update_interval,
             stats_update_coalesce: config.stats_update_coalesce,
+            watch_idle_timeout: config.watch_idle_timeout,
             reverse_tunnel: config.reverse_tunnel,
             tls_cert_pem: config.tls_cert_pem,
             grpc_tls_ca_cert_pem: config.grpc_tls_ca_cert_pem,
