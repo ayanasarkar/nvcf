@@ -79,7 +79,7 @@ func TestPodHold_Companion(t *testing.T) {
 			t.Errorf("%s: freeze = %s, want 1", c, got)
 		}
 	}
-	if _, err := os.Stat(a.holdRecordPath(key)); err != nil {
+	if _, err := os.Stat(a.holdRecordPath(key)[0]); err != nil {
 		t.Errorf("the hold is not recorded: %v", err)
 	}
 	if a.heldTargetDir(key) != target {
@@ -96,7 +96,7 @@ func TestPodHold_Companion(t *testing.T) {
 	if frozenState(t, filepath.Join(pod, "cri-pause")) != "0" {
 		t.Error("a released hold leaves the pod frozen")
 	}
-	if _, err := os.Stat(a.holdRecordPath(key)); !os.IsNotExist(err) {
+	if _, err := os.Stat(a.holdRecordPath(key)[0]); !os.IsNotExist(err) {
 		t.Errorf("a released hold is still recorded: %v", err)
 	}
 	a.releaseHold(key, log) // twice: a no-op
@@ -245,7 +245,7 @@ func TestPodHold_FailedThawIsRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.releaseHold(key, log)
-	if _, err := os.Stat(a.holdRecordPath(key)); err != nil {
+	if _, err := os.Stat(a.holdRecordPath(key)[0]); err != nil {
 		t.Fatalf("a hold whose thaw failed lost its record: %v", err)
 	}
 	if err := os.Remove(freeze); err != nil {
@@ -262,7 +262,7 @@ func TestPodHold_FailedThawIsRetried(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(a.holdRecordPath(key)); os.IsNotExist(err) {
+		if _, err := os.Stat(a.holdRecordPath(key)[0]); os.IsNotExist(err) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -288,7 +288,7 @@ func TestThawAfterDump(t *testing.T) {
 	if err := writeHoldRecord(record, []string{cg}); err != nil {
 		t.Fatal(err)
 	}
-	thawAfterDump(cg, record, log)
+	thawAfterDump(cg, holdRecord{record}, log)
 	if b, _ := os.ReadFile(filepath.Join(cg, "cgroup.freeze")); string(b) != "0" {
 		t.Errorf("cgroup.freeze = %q, want 0", b)
 	}
@@ -300,8 +300,267 @@ func TestThawAfterDump(t *testing.T) {
 	if err := writeHoldRecord(record, []string{gone}); err != nil {
 		t.Fatal(err)
 	}
-	thawAfterDump(gone, record, log)
+	thawAfterDump(gone, holdRecord{record}, log)
 	if _, err := os.Stat(record); !os.IsNotExist(err) {
 		t.Error("the hold record of a cgroup gone with its container was kept")
+	}
+}
+
+// A data root move between two runs of the agent: the second run has a new
+// checkpoint directory, and must still thaw what the first one held.
+func TestRecoverPodHoldsAfterTheCheckpointDirMoved(t *testing.T) {
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: holdDir}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a", "cri-b")
+	if err := a.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	moved := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: holdDir}}
+	moved.recoverPodHolds(log)
+	for _, c := range []string{"cri-a", "cri-b"} {
+		if frozenState(t, filepath.Join(pod, c)) != "0" {
+			t.Errorf("%s still frozen after the agent restarted with a new checkpoint directory", c)
+		}
+	}
+	if ents, _ := os.ReadDir(filepath.Join(holdDir, "pod-holds")); len(ents) != 0 {
+		t.Errorf("hold records left: %d", len(ents))
+	}
+}
+
+// An agent from before RecordDir recorded its holds under its own
+// checkpoint directory. After an upgrade that also moves the data root,
+// the new agent reads that old directory too and thaws the pod.
+func TestRecoverPodHoldsFromAPreviousCheckpointDir(t *testing.T) {
+	oldCkpt := t.TempDir()
+	old := &Agent{config: Config{CheckpointDir: oldCkpt}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a")
+	if err := old.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	holdDir := t.TempDir()
+	upgraded := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: holdDir,
+		PreviousCheckpointDirs: []string{oldCkpt}}}
+	upgraded.recoverPodHolds(log)
+	if frozenState(t, filepath.Join(pod, "cri-a")) != "0" {
+		t.Error("the pod an older agent held under its old checkpoint directory is still frozen")
+	}
+	if ents, _ := os.ReadDir(filepath.Join(oldCkpt, ".pod-holds")); len(ents) != 0 {
+		t.Errorf("old hold records left: %d", len(ents))
+	}
+}
+
+// A previous hold directory the agent can read but not write (the host
+// root is mounted read-only): a hold it cannot thaw yet moves to RecordDir,
+// where the retries and the next run find it.
+func TestRecoverPodHoldsMovesAnUnthawedOldRecord(t *testing.T) {
+	oldRoot := t.TempDir()
+	oldDir := filepath.Join(oldRoot, ".pod-holds")
+	pod := fakePodCgroup(t, "cri-a")
+	// A cgroup.freeze that is a directory cannot be written: the thaw fails.
+	stuck := filepath.Join(pod, "cri-a")
+	if err := os.Remove(filepath.Join(stuck, "cgroup.freeze")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(stuck, "cgroup.freeze"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHoldRecord(filepath.Join(oldDir, "s1_ns_p.json"), []string{stuck}); err != nil {
+		t.Fatal(err)
+	}
+	// The retry it starts waits a second before its first try: past the
+	// check below.
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: holdDir, PreviousCheckpointDirs: []string{oldRoot}}}
+	a.recoverPodHolds(logrus.NewEntry(logrus.New()))
+	moved := filepath.Join(holdDir, "pod-holds", "s1_ns_p.json")
+	if _, err := os.Stat(moved); err != nil {
+		t.Errorf("the unthawed hold was not moved to the hold directory: %v", err)
+	}
+	// The cgroup thaws again: the retry thaws it and removes the record,
+	// and ends before the test does.
+	if err := os.Remove(filepath.Join(stuck, "cgroup.freeze")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "cgroup.freeze"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(moved); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the retry did not thaw the pod")
+		}
+	}
+	if frozenState(t, stuck) != "0" {
+		t.Error("the retry left the pod frozen")
+	}
+}
+
+func TestRecordDirsFromTheChart(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	mounted, old1, old2 := t.TempDir(), t.TempDir(), t.TempDir()
+	dir, prev := RecordDirs(mounted, " "+old1+", relative,,"+filepath.Join(old1, "absent")+","+old2+"/ ", log)
+	if dir != mounted {
+		t.Errorf("hold dir = %q, want the mounted %q", dir, mounted)
+	}
+	// Relative and unmounted entries are skipped: a required copy there
+	// would fail every hold.
+	want := []string{old1, old2}
+	if strings.Join(prev, "|") != strings.Join(want, "|") {
+		t.Errorf("previous = %q, want %q", prev, want)
+	}
+	// Not mounted: a record in the container's own filesystem would be lost
+	// with it, so holds stay under the checkpoint directory.
+	if dir, _ := RecordDirs(filepath.Join(mounted, "absent"), "", log); dir != "" {
+		t.Errorf("an absent hold dir was used: %q", dir)
+	}
+}
+
+// A rollback to an agent from before RecordDir, mid-capture: that agent
+// reads only <CheckpointDir>/.pod-holds, so the hold is recorded there
+// too, and it thaws the pod. A thaw removes both records.
+func TestPodHoldRecordMirroredForRollback(t *testing.T) {
+	ckpt := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: ckpt, RecordDir: t.TempDir()}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a")
+	key := holdKey("s1", "ns", "p")
+	if err := a.holdCgroups(key, filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(filepath.Join(ckpt, ".pod-holds")); len(ents) != 1 {
+		t.Fatalf("hold not mirrored under the checkpoint directory: %d records", len(ents))
+	}
+	older := &Agent{config: Config{CheckpointDir: ckpt}}
+	older.recoverPodHolds(log)
+	if frozenState(t, filepath.Join(pod, "cri-a")) != "0" {
+		t.Error("an agent rolled back to reads no record and leaves the pod frozen")
+	}
+	// The newer agent's own release removes both records.
+	pod2 := fakePodCgroup(t, "cri-b")
+	key2 := holdKey("s2", "ns", "q")
+	if err := a.holdCgroups(key2, filepath.Join(pod2, "cri-b"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	rec := a.holdRecordPath(key2)
+	if len(rec) != 2 {
+		t.Fatalf("record files %v, want the hold dir and the checkpoint dir", rec)
+	}
+	a.releaseHold(key2, log)
+	for _, p := range rec {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("record %s left after the release", p)
+		}
+	}
+	// The record the older agent could not remove (in the hold dir) is
+	// thawed again, harmlessly, and removed by the next newer agent.
+	a.recoverPodHolds(log)
+	if ents, _ := os.ReadDir(filepath.Join(a.config.RecordDir, "pod-holds")); len(ents) != 0 {
+		t.Errorf("records left in the hold dir: %d", len(ents))
+	}
+}
+
+// A hold whose copy for an older agent cannot be written is not taken: a
+// rollback would find no record of it. The primary record goes too.
+func TestPodHoldNeedsTheRollbackCopy(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: file, RecordDir: holdDir}}
+	pod := fakePodCgroup(t, "cri-a")
+	if err := a.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, logrus.NewEntry(logrus.New())); err == nil {
+		t.Error("a hold without its rollback copy was taken")
+	}
+	if frozenState(t, filepath.Join(pod, "cri-a")) == "1" {
+		t.Error("the pod was frozen without its rollback copy")
+	}
+	if ents, _ := os.ReadDir(filepath.Join(holdDir, "pod-holds")); len(ents) != 0 {
+		t.Errorf("primary record left: %d", len(ents))
+	}
+}
+
+// A primary record left empty by a failed rewrite: the copy under the
+// checkpoint directory still names the hold, and recovery thaws it.
+func TestRecoverPodHoldsFallsBackToTheCopy(t *testing.T) {
+	ckpt, holdDir := t.TempDir(), t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: ckpt, RecordDir: holdDir}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a")
+	key := holdKey("s1", "ns", "p")
+	if err := a.holdCgroups(key, filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.holdRecordPath(key)[0], nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	(&Agent{config: a.config}).recoverPodHolds(log)
+	if frozenState(t, filepath.Join(pod, "cri-a")) != "0" {
+		t.Error("the pod stayed frozen: recovery skipped the valid copy")
+	}
+}
+
+// Rewriting a record (a thaw that failed in part) never deletes the
+// records there are: a copy that cannot be rewritten keeps its old content,
+// and the primary still names what is frozen.
+func TestPodHoldRecordUpdateKeepsRecords(t *testing.T) {
+	primary, copyDir := t.TempDir(), t.TempDir()
+	rec := holdRecord{filepath.Join(primary, "k.json"), filepath.Join(copyDir, "k.json")}
+	if err := rec.write([]string{"/a", "/b"}); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	// The copy cannot be rewritten: its directory takes no new file, so
+	// the temp file of the atomic replace fails.
+	if err := os.Chmod(copyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(copyDir, 0o755) })
+	if err := writeHoldRecord(rec[1], []string{"/b"}); err == nil {
+		t.Fatal("the copy's rewrite did not fail; the test proves nothing")
+	}
+	if err := rec.update([]string{"/b"}); err != nil {
+		t.Errorf("update with only the copy unwritable: %v", err)
+	}
+	if b, err := os.ReadFile(rec[0]); err != nil || string(b) != `["/b"]` {
+		t.Errorf("primary = %q, %v; want [\"/b\"]", b, err)
+	}
+	// The copy keeps its old record, which still names what is frozen.
+	if b, err := os.ReadFile(rec[1]); err != nil || string(b) != `["/a","/b"]` {
+		t.Errorf("copy = %q, %v; want the old record kept", b, err)
+	}
+}
+
+// Tenth pass: pods frozen by the new agent (new checkpoint root), the agent
+// interrupted, then chart and image rolled back. The older agent runs with
+// the old checkpoint root and knows nothing of RecordDir; every held
+// cgroup still thaws, because the hold was also recorded under each earlier
+// checkpoint root the chart mounts.
+func TestRollbackToTheOldRootThawsEveryHold(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	log := logrus.NewEntry(logrus.New())
+	current := &Agent{config: Config{CheckpointDir: newRoot, RecordDir: t.TempDir(),
+		PreviousCheckpointDirs: []string{oldRoot}}}
+	p1 := fakePodCgroup(t, "cri-a", "cri-b")
+	p2 := fakePodCgroup(t, "cri-c")
+	if err := current.holdCgroups(holdKey("s1", "ns", "p1"), filepath.Join(p1, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.holdCgroups(holdKey("s1", "ns", "p2"), filepath.Join(p2, "cri-c"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupted: no release. Rolled back: the old image, the old root.
+	rolledBack := &Agent{config: Config{CheckpointDir: oldRoot}}
+	rolledBack.recoverPodHolds(log)
+	for _, c := range []string{filepath.Join(p1, "cri-a"), filepath.Join(p1, "cri-b"), filepath.Join(p2, "cri-c")} {
+		if frozenState(t, c) != "0" {
+			t.Errorf("%s still frozen after the rollback to the old root", c)
+		}
 	}
 }

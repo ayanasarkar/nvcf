@@ -224,6 +224,8 @@ spec:
       value: nvcr.io/org/opentelemetry-collector:0.74.0
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       value: https://prod.otel.example.com:8282
+    - name: PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS
+      value: "55000"
     - name: SHARED_CONFIG_DIR
       value: /config/shared
     - name: SIDECAR_REGISTRY_CREDENTIAL

@@ -282,9 +282,10 @@ func TestFreeSpaceIsCheckedAgainWithoutPreparesThatFinishedDuringTheBoundWait(t 
 	}
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	client := &boundWait{Fake: fake, started: make(chan struct{}), held: make(chan struct{}),
 		release: make(chan struct{}), finished: make(chan struct{}), submitted: make(chan struct{})}
@@ -345,9 +346,10 @@ func TestABatchRecordedJustAfterIntakeReachesTheBoundLetsIntakeGoOn(t *testing.T
 	spool, closed := spoolWith(t, segments...)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	client := &heldFirstSubmit{Fake: fake, entered: make(chan struct{}), gate: make(chan struct{})}
 	var prepared atomic.Int64
@@ -597,9 +599,10 @@ func TestAFullBatchIsSubmittedWhilePreparingGoesOn(t *testing.T) {
 	spool, closed := spoolWith(t, segments...)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   2,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          2,
 	})
 	client := &watchedSubmits{first: make(chan struct{})}
 	client.hookedFormat = hookedFormat{Fake: fake, onWrite: func(target format.Target, _ transform.Record) error {
@@ -650,9 +653,10 @@ func TestABacklogKeepsPreparingPastTheBoundWhileAFullBatchUploads(t *testing.T) 
 	var once sync.Once
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	client := &gatedSubmits{hookedFormat: hookedFormat{Fake: fake, onWrite: func(target format.Target, _ transform.Record) error {
 		if target.Segment.Index >= 16 {

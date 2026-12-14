@@ -24,33 +24,19 @@ import {
 	TableHeaderCell,
 	TableRoot,
 	TableRow,
+	TableSortButton,
 } from "@nvidia/foundations-react-core";
 import {
 	flexRender,
 	type Header,
 	type Row,
 	type RowData,
-	type SortDirection,
 	type Table,
 } from "@tanstack/react-table";
 import clsx from "clsx";
-import {
-	ArrowDown,
-	ArrowUp,
-	ArrowUpDown,
-	CircleSlash,
-	Eye,
-	Lightbulb,
-	SearchX,
-} from "lucide-react";
+import { CircleSlash, Eye, Lightbulb, SearchX } from "lucide-react";
 import { type CSSProperties, memo, type ReactNode, useMemo } from "react";
 import { useDataTable } from "./DataTableContext";
-
-function SortIcon({ sorted }: { sorted: false | SortDirection }) {
-	if (sorted === "asc") return <ArrowUp size="1em" />;
-	if (sorted === "desc") return <ArrowDown size="1em" />;
-	return <ArrowUpDown size="1em" />;
-}
 
 function HeaderCell({ header }: { header: Header<unknown, unknown> }) {
 	const canSort = header.column.getCanSort();
@@ -63,20 +49,22 @@ function HeaderCell({ header }: { header: Header<unknown, unknown> }) {
 
 	return (
 		<TableHeaderCell
+			aria-sort={
+				sorted === "asc"
+					? "ascending"
+					: sorted === "desc"
+						? "descending"
+						: undefined
+			}
 			className="relative"
 			style={{
 				width: `calc(var(--header-${header.id}-size) * 1px)`,
 			}}
 		>
 			{canSort ? (
-				<Button
-					className="-mx-3 -my-2"
-					kind="tertiary"
-					onClick={header.column.getToggleSortingHandler()}
-				>
+				<TableSortButton onClick={header.column.getToggleSortingHandler()}>
 					{content}
-					<SortIcon sorted={sorted} />
-				</Button>
+				</TableSortButton>
 			) : (
 				content
 			)}
@@ -146,7 +134,11 @@ function NoColumnsMessage() {
 }
 
 interface ContentProps<TData extends RowData> {
-	renderContent?: (props: { rows: Row<TData>[] }) => ReactNode;
+	renderContent?: (props: {
+		rows: Row<TData>[];
+		/** The `original` of each row in `rows`, stable until the rows change. */
+		data: TData[];
+	}) => ReactNode;
 	emptyMessage?: ReactNode;
 	noResultsMessage?: ReactNode;
 	noColumnsMessage?: ReactNode;
@@ -185,7 +177,8 @@ export function Content<TData extends RowData>({
 
 	const hasData = table.getCoreRowModel().rows.length > 0;
 	const hasFilteredResults = table.getFilteredRowModel().rows.length > 0;
-	const rows = table.getRowModel().rows;
+	const rows = table.getRowModel().rows as Row<TData>[];
+	const data = useMemo(() => rows.map((row) => row.original), [rows]);
 
 	// `renderContent` ignores column visibility, so it can't be blanked out.
 	if (!renderContent && table.getVisibleLeafColumns().length === 0) {
@@ -201,7 +194,7 @@ export function Content<TData extends RowData>({
 	}
 
 	if (renderContent) {
-		return <>{renderContent({ rows: rows as Row<TData>[] })}</>;
+		return <>{renderContent({ rows, data })}</>;
 	}
 
 	return (

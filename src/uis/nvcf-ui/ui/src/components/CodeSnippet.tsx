@@ -30,6 +30,7 @@ interface CodeSnippetProps {
 	value: CodeSnippetCodeProps["value"];
 	language?: CodeSnippetLanguage;
 	kind?: CodeSnippetRootProps["kind"];
+	copyButton?: CodeSnippetRootProps["copyButton"];
 	slotActions?: ReactNode;
 	className?: string;
 }
@@ -45,18 +46,32 @@ export function CodeSnippet({
 	value,
 	language,
 	kind = "block",
+	copyButton = "header",
 	slotActions,
 	className,
 }: CodeSnippetProps) {
+	const copy = (
+		<CopyButton
+			ariaLabel="Copy code"
+			className={
+				copyButton === "inline"
+					? "nv-code-snippet-copy-button--inline"
+					: undefined
+			}
+			value={value}
+		/>
+	);
+
 	return (
-		<CodeSnippetRoot className={className} kind={kind}>
-			{kind === "block" ? (
+		<CodeSnippetRoot className={className} copyButton={copyButton} kind={kind}>
+			{kind === "block" && (slotActions || copyButton === "header") ? (
 				<CodeSnippetActions>
 					{slotActions}
-					<CopyButton ariaLabel="Copy code" value={value} />
+					{copyButton === "header" && copy}
 				</CodeSnippetActions>
 			) : null}
 			<CodeSnippetCode language={language} value={value} />
+			{kind === "block" && copyButton === "inline" && copy}
 		</CodeSnippetRoot>
 	);
 }

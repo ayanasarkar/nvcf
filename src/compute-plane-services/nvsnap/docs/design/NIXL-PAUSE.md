@@ -77,7 +77,7 @@ When the capture paused the connector:
 
    The agent disposes of the placeholder, whose engine runs and takes no requests, on every path: a group's leader for its members, the automatic restore for its pod, and the agent itself, in the background after it answers, for a single-pod restore requested through `POST /v1/restore` (the pod is deleted when its controller replaces it, else started cold in place). The restore's marker on the node (`capture_marker.go`) stays until the disposal is done, so an agent that stops before it replaces the pod on its next run.
 
-A restore into another pod also needs the library's UCX route refresh. UCX reads the routing table once per process, and a restored process would otherwise keep the old pod's routes. The library handles UCX 1.22; with another version it logs that UCX keeps the old routes, and `nixl-resume` fails as above.
+A restore into another pod also needs the library's UCX route refresh. UCX reads the routing table once per process, and a restored process would otherwise keep the old pod's routes. From `load` on, the library answers UCX's route checks from the kernel. It does not go by the network namespace's inode number: the kernel reuses those, so a pod restored onto its capture node can get the captured pod's number back. The library handles UCX 1.21 to 1.23 (NIXL 1.5.2 bundles 1.23); with another version it logs that UCX keeps the old routes, and `nixl-resume` fails as above.
 
 ## Not covered
 

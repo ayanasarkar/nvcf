@@ -230,8 +230,8 @@ func isDecisionRoute(r *http.Request) bool {
 // 400 is treated as the backend's. Stargate also answers a bare 400 for a
 // missing or malformed control header (X-Input-Tokens, X-Max-Wait-Ms,
 // X-Request-Slo-Ms) or a missing cache affinity key when the load balancer
-// policy requires one. On decision routes the provider deletes client copies
-// of those headers and always sets X-Input-Tokens, so only the affinity key
+// policy requires one. On every route the provider deletes client copies of
+// those headers and always sets X-Input-Tokens, so only the affinity key
 // policy can still produce one; such a 400 is relayed as an empty backend 400.
 var bareRouterErrorStatuses = map[int]bool{
 	http.StatusRequestEntityTooLarge: true,

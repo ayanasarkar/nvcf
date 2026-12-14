@@ -45,15 +45,12 @@ import (
 )
 
 const (
-	headerResponsesInput        = "X-Input-Tokens"
-	headerResponsesEstimate     = "X-Token-Estimate"
 	headerResponsesRequest      = "X-Request-Id"
 	headerResponsesRegion       = "X-NVCF-Target-Region"
 	headerResponsesLegacyRegion = "X-Groq-Region"
 	headerResponsesRouting      = "X-Routing-Key"
 	headerResponsesMethod       = "X-Routing-Method"
 	headerResponsesModel        = "X-Model"
-	headerResponsesAffinity     = "X-Cache-Affinity-Key"
 	headerResponsesPriority     = "X-Priority"
 
 	msgNativeResponsesNoTerminal = "responses proxy stream ended without a terminal response event"
@@ -238,11 +235,6 @@ func (h *ResponsesHandlers) dispatchNativeResponsesRequest(
 	headers.Set(echo.HeaderContentLength, strconv.Itoa(len(body)))
 	// The gateway parses the upstream stream, so it must not arrive compressed.
 	headers.Set(echo.HeaderAcceptEncoding, "identity")
-	headers.Set(headerResponsesInput, strconv.Itoa(request.InputTokens))
-	headers.Set(
-		headerResponsesEstimate,
-		strconv.Itoa(request.InputTokens+request.MaxOutputTokens),
-	)
 	setResponsesProxyContextHeaders(headers, c.RequestContext())
 
 	resp, err := h.handlers.proxyProvider.Proxy(
@@ -288,9 +280,6 @@ func setResponsesProxyContextHeaders(headers http.Header, reqCtx *requestctx.Req
 	}
 	if reqCtx.Model != "" {
 		headers.Set(headerResponsesModel, reqCtx.Model)
-	}
-	if reqCtx.CacheAffinityKey != "" {
-		headers.Set(headerResponsesAffinity, reqCtx.CacheAffinityKey)
 	}
 	// X-Priority is gateway-owned: strip any client-supplied value from the
 	// cloned inbound headers, then set it only when a priority resolved.

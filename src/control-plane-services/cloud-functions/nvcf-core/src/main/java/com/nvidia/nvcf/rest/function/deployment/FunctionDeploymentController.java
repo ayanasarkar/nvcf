@@ -281,7 +281,8 @@ public class FunctionDeploymentController {
                                                              "update"));
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId, functionId, functionVersionId);
-        return functionDeploymentFacade.updateGpuSpecification(deploymentEntity,
+        return functionDeploymentFacade.updateGpuSpecification(ncaId,
+                                                               deploymentEntity,
                                                                gpuSpecId,
                                                                updateGpuSpecRequest,
                                                                httpServletRequest,

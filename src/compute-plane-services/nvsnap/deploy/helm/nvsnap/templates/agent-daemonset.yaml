@@ -13,6 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 {{- if .Values.agent.enabled }}
+{{- /* Validates agent.dataRoot and every per-path key that is set, even
+       those of features turned off, so a value on the image storage fails
+       now rather than when the feature is turned on. */ -}}
+{{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.dataRoot" "path" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
+{{- $hp := .Values.agent.hostPaths }}
+{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" }}
+{{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
+{{- end }}
+{{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -97,7 +106,7 @@ spec:
             # Translate in-container --checkpoint-dir to the host path
             # for the capture-write writer Job. MUST match the hostPath
             # mount below.
-            - --checkpoint-host-dir={{ .Values.agent.hostPaths.checkpoints }}
+            - --checkpoint-host-dir={{ include "nvsnap.agent.checkpointsPath" . }}
             {{- with .Values.agent.rails }}
             {{- if .enabled }}
             # Rails tier of the restore fetch (templates/rails.yaml).
@@ -142,7 +151,7 @@ spec:
             {{- end }}
             {{- end }}
             - --rootfs-capture
-            - --rootfs-cache-dir={{ .Values.agent.hostPaths.nvsnapCache }}
+            - --rootfs-cache-dir={{ include "nvsnap.agent.cachePath" . }}
             {{- if .Values.agent.podCacheDir }}
             # cachedir (ember) mode: capture ONLY this in-pod dir as the
             # rox root and RO-mount it back at restore (no overlayfs). The
@@ -171,7 +180,7 @@ spec:
             {{- if and .Values.agent.cacheVolume .Values.agent.cacheVolume.refreshCooldown }}
             - --cache-set-refresh-cooldown={{ .Values.agent.cacheVolume.refreshCooldown }}
             {{- end }}
-            - --model-volume-host-root={{ .Values.agent.hostPaths.nvsnapModels | default "/var/lib/containerd/nvsnap-models" }}
+            - --model-volume-host-root={{ include "nvsnap.agent.modelsPath" . }}
             {{- end }}
             {{- if and .Values.agent.nodeModelCache .Values.agent.nodeModelCache.enabled }}
             {{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
@@ -182,7 +191,7 @@ spec:
             {{- end }}
             # node-local model cache (values: agent.nodeModelCache)
             - --node-model-cache
-            - --node-model-cache-root={{ .Values.agent.nodeModelCache.root | default "/var/lib/containers/nvsnap-model-cache" }}
+            - --node-model-cache-root={{ include "nvsnap.agent.modelCachePath" . }}
             - --node-model-cache-max-percent={{ .Values.agent.nodeModelCache.maxPercent | default 30 }}
             - --node-model-cache-wait={{ .Values.agent.nodeModelCache.wait | default 600 }}
             - --node-model-cache-fetch-timeout={{ .Values.agent.nodeModelCache.fetchTimeout | default "30m" }}
@@ -202,7 +211,7 @@ spec:
             # path further down — the webhook patches kubelet pod
             # specs with paths built off this root, and kubelet runs
             # in host namespace.
-            - --overlay-root={{ .Values.agent.hostPaths.nvsnapOverlays | default "/var/lib/containerd/nvsnap-overlays" }}
+            - --overlay-root={{ include "nvsnap.agent.overlaysPath" . }}
             {{- $keep := .Values.agent.captureDiskKeepPercent }}
             - --capture-disk-keep-percent={{ if or (kindIs "invalid" $keep) (eq (toString $keep) "") }}20{{ else }}{{ int $keep }}{{ end }}
             {{- with .Values.agent.criuGhostLimit }}
@@ -375,6 +384,36 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            # Host path of the checkpoint directory, where the cuda-checkpoint
+            # wrapper is dropped for nsenter (internal/cuda/checkpoint.go);
+            # unset, the agent assumes the old /var/lib/containerd default.
+            - name: NVSNAP_CHECKPOINT_HOST_PATH
+              value: {{ include "nvsnap.agent.checkpointsPath" . | quote }}
+            # Data on the image filesystem guard (internal/agent/data_fs_guard.go):
+            # the agent stays not ready, and runs nothing, while a data
+            # directory shares a filesystem with the runtime's image storage
+            # on a node whose kubelet volume is separate. Env, not flags: an
+            # agent image older than the guard ignores them instead of
+            # exiting on an unknown flag.
+            - name: NVSNAP_IMAGE_STORAGE_DIR
+              value: {{ .Values.agent.hostPaths.containerdStorage | quote }}
+            - name: NVSNAP_ALLOW_DATA_ON_IMAGE_FS
+              value: {{ .Values.agent.allowDataOnImageFs | default false | toString | quote }}
+            # Records startup recovery reads (pod holds, capture markers,
+            # restore records) are kept in a host directory no data root
+            # change can hide, and also under every earlier checkpoint
+            # directory (the previous chart default plus
+            # agent.previousCheckpointDirs), the only place an agent rolled
+            # back to one of them looks. Env, not flags, so an older image
+            # ignores them.
+            - name: NVSNAP_RECORD_DIR
+              value: /run/nvsnap
+            {{- $prevDirs := list }}
+            {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
+            {{- if $d }}{{ $prevDirs = append $prevDirs (printf "/var/lib/nvsnap/previous-checkpoints/%d" $i) }}{{ end }}
+            {{- end }}
+            - name: NVSNAP_PREVIOUS_CHECKPOINT_DIRS
+              value: {{ $prevDirs | join "," | quote }}
             - name: PATH
               value: "/criu-bundle:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             {{- $method := .Values.agent.captureMethod | default "cachedir" }}
@@ -429,6 +468,14 @@ spec:
               mountPropagation: Bidirectional
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: nvsnap-records
+              mountPath: /run/nvsnap
+            {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
+            {{- if $d }}
+            - name: previous-checkpoints-{{ $i }}
+              mountPath: /var/lib/nvsnap/previous-checkpoints/{{ $i }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.agent.podCacheDir }}
             # cachedir env template, read by the webhook on capture inject.
             - name: cachedir-env
@@ -447,9 +494,14 @@ spec:
             - name: host-proc
               mountPath: /host/proc
               readOnly: true
+            # HostToContainer: the GPU operator's driver pod mounts its
+            # root at /run/nvidia/driver each time it starts. Without
+            # propagation an agent started before a driver restart keeps
+            # the old, empty mount point: no nvidia-smi, no libcuda.
             - name: host-nvidia-run
               mountPath: /host/run/nvidia
               readOnly: true
+              mountPropagation: HostToContainer
             - name: host-usr
               mountPath: /host/usr
               readOnly: true
@@ -463,9 +515,9 @@ spec:
               mountPath: {{ .Values.agent.hostPaths.containerdStorage }}
               mountPropagation: HostToContainer
             - name: nvsnap-cache
-              mountPath: {{ .Values.agent.hostPaths.nvsnapCache }}
+              mountPath: {{ include "nvsnap.agent.cachePath" . }}
             - name: nvsnap-staging
-              mountPath: {{ .Values.agent.hostPaths.nvsnapStaging }}
+              mountPath: {{ include "nvsnap.agent.stagingPath" . }}
             # nvsnap#194: OverlayFS scratch root. MUST be a hostPath on
             # the node's real filesystem (ext/xfs), NOT the agent
             # container's writable overlayfs layer — overlay-on-overlay
@@ -478,7 +530,7 @@ spec:
             # namespace — host path and container path must match
             # exactly or kubelet's hostPath type check fails.
             - name: nvsnap-overlays
-              mountPath: {{ .Values.agent.hostPaths.nvsnapOverlays | default "/var/lib/containerd/nvsnap-overlays" }}
+              mountPath: {{ include "nvsnap.agent.overlaysPath" . }}
               mountPropagation: Bidirectional
             {{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
             # Completed model volumes are bound here for readers on block
@@ -486,14 +538,14 @@ spec:
             # so the bind reaches kubelet. Not under the overlays root: its
             # sweeper removes entries it does not own.
             - name: nvsnap-models
-              mountPath: {{ .Values.agent.hostPaths.nvsnapModels | default "/var/lib/containerd/nvsnap-models" }}
+              mountPath: {{ include "nvsnap.agent.modelsPath" . }}
               mountPropagation: Bidirectional
             {{- end }}
             {{- if and .Values.agent.nodeModelCache .Values.agent.nodeModelCache.enabled }}
             # Node model cache: same path in the agent and on the host, as
             # admission mounts <root>/<key> read-only into download inits.
             - name: nvsnap-model-cache
-              mountPath: {{ .Values.agent.nodeModelCache.root | default "/var/lib/containers/nvsnap-model-cache" }}
+              mountPath: {{ include "nvsnap.agent.modelCachePath" . }}
             {{- if .Values.agent.nodeModelCache.singleFlight }}
             # Single flight writes waiting pods' model volumes; the host
             # root above is read-only. HostToContainer: pods' in-memory
@@ -508,9 +560,12 @@ spec:
               mountPath: /etc/nvsnap/webhook
               readOnly: true
             {{- end }}
+          # Liveness is TCP: an agent the startup guard blocks keeps serving
+          # (its /health fails), so it is not restarted in a loop. Readiness
+          # is /health, which every agent image serves, so an image older
+          # than the guard still becomes ready.
           livenessProbe:
-            httpGet:
-              path: /health
+            tcpSocket:
               port: 8081
             initialDelaySeconds: 10
             periodSeconds: 30
@@ -572,18 +627,34 @@ spec:
         {{- end }}
         - name: checkpoints
           hostPath:
-            path: {{ .Values.agent.hostPaths.checkpoints }}
+            path: {{ include "nvsnap.agent.checkpointsPath" . }}
             type: DirectoryOrCreate
+        # Recovery records: tmpfs on the host, so they last exactly as long
+        # as what they record can (until reboot), wherever the data root is.
+        - name: nvsnap-records
+          hostPath:
+            path: /run/nvsnap
+            type: DirectoryOrCreate
+        # Earlier checkpoint directories, for the records an agent rolled
+        # back to one of them reads (the kubelet resolves host symlinks).
+        {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
+        {{- if $d }}
+        - name: previous-checkpoints-{{ $i }}
+          hostPath:
+            path: {{ $d }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- end }}
         {{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
         - name: nvsnap-models
           hostPath:
-            path: {{ .Values.agent.hostPaths.nvsnapModels | default "/var/lib/containerd/nvsnap-models" }}
+            path: {{ include "nvsnap.agent.modelsPath" . }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if and .Values.agent.nodeModelCache .Values.agent.nodeModelCache.enabled }}
         - name: nvsnap-model-cache
           hostPath:
-            path: {{ .Values.agent.nodeModelCache.root | default "/var/lib/containers/nvsnap-model-cache" }}
+            path: {{ include "nvsnap.agent.modelCachePath" . }}
             type: DirectoryOrCreate
         {{- if .Values.agent.nodeModelCache.singleFlight }}
         - name: kubelet-pods
@@ -624,11 +695,11 @@ spec:
             type: Directory
         - name: nvsnap-cache
           hostPath:
-            path: {{ .Values.agent.hostPaths.nvsnapCache }}
+            path: {{ include "nvsnap.agent.cachePath" . }}
             type: DirectoryOrCreate
         - name: nvsnap-staging
           hostPath:
-            path: {{ .Values.agent.hostPaths.nvsnapStaging }}
+            path: {{ include "nvsnap.agent.stagingPath" . }}
             type: DirectoryOrCreate
         # nvsnap#194: see mountPath comment above. Default-overridable
         # so the path can be relocated to the local NVMe on clusters
@@ -636,7 +707,7 @@ spec:
         # vs 5.5TB local SSD).
         - name: nvsnap-overlays
           hostPath:
-            path: {{ .Values.agent.hostPaths.nvsnapOverlays | default "/var/lib/containerd/nvsnap-overlays" }}
+            path: {{ include "nvsnap.agent.overlaysPath" . }}
             type: DirectoryOrCreate
         # nvsnap#184: bundle-staging hostPath. The nvsnap-bundle-stage
         # initContainer writes /nvsnap (tools) + /nvsnap-lib (intercept

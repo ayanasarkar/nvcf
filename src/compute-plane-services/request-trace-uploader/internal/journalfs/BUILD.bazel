@@ -34,6 +34,7 @@ alias(
 go_test(
     name = "journalfs_test",
     srcs = [
+        "auto_release_test.go",
         "batch_test.go",
         "durability_test.go",
         "fence_test.go",

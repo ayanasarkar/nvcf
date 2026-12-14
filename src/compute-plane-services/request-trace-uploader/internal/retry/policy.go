@@ -49,8 +49,8 @@ const (
 	ActionRetain Action = "retain"
 	// ActionResendOnce sends a job's work again as a new job, but only once:
 	// the job failed in a way that may still have landed, so the resend is
-	// counted as a possible duplicate, and a second such failure is kept
-	// for an operator.
+	// counted as a possible duplicate. A second such failure is stranded,
+	// subject to the automatic-release wait and allowance.
 	ActionResendOnce Action = "resend_once"
 )
 

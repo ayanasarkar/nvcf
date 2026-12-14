@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -23,7 +20,10 @@ package v1
 
 // ScaleSpecApplyConfiguration represents a declarative configuration of the ScaleSpec type for use
 // with apply.
+//
+// ScaleSpec describes the attributes of a scale subresource.
 type ScaleSpecApplyConfiguration struct {
+	// replicas is the desired number of instances for the scaled object.
 	Replicas *int32 `json:"replicas,omitempty"`
 }
 

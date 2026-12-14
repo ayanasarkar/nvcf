@@ -4,6 +4,7 @@ go_library(
     name = "service",
     srcs = [
         "adapters.go",
+        "auto_release.go",
         "backlog.go",
         "cleanup.go",
         "confirm.go",
@@ -53,6 +54,9 @@ go_library(
 go_test(
     name = "service_test",
     srcs = [
+        "auto_release_admission_test.go",
+        "auto_release_grace_test.go",
+        "auto_release_internal_test.go",
         "backlog_internal_test.go",
         "capture_test.go",
         "crash_test.go",
@@ -68,6 +72,7 @@ go_test(
         "health_e2e_test.go",
         "hold_internal_test.go",
         "jobid_log_e2e_test.go",
+        "lanes_internal_test.go",
         "leftovers_e2e_test.go",
         "loadenv_test.go",
         "media_e2e_test.go",
@@ -77,6 +82,7 @@ go_test(
         "parallel_e2e_test.go",
         "pipeline_e2e_test.go",
         "pipeline_internal_test.go",
+        "poll_quarantine_internal_test.go",
         "quarantine_e2e_test.go",
         "release_e2e_test.go",
         "secrets_e2e_test.go",

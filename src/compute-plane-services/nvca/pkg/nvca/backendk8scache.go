@@ -223,6 +223,10 @@ type BackendK8sCache struct {
 	periodicInstanceStatusUpdateInterval time.Duration
 	csiVolumeMountOptions                []string
 
+	// Live reads of Pod instances by the instance status loop, which bound how long an instance is
+	// served from the informer cache.
+	instancePodLiveReads instancePodLiveReads
+
 	// Node features client, for retrieving instance type data.
 	nfClient nodefeatures.Client
 	// Registration instance type cache, since computing may be expensive.
@@ -2305,8 +2309,14 @@ func (c *BackendK8sCache) applyICMSRequestStatusChange(ctx context.Context,
 		}
 
 		// Update ICMS request
+		storedReqStatus := srLat.Status.RequestStatus
 		modify(ctx, srLat)
 		newReqStatus = srLat.Status.RequestStatus
+		if newReqStatus == storedReqStatus {
+			// This write leaves the request status as stored, so it records no span transition and leaves
+			// the span bookkeeping to the write that changed the status.
+			newReqStatus = prevReqStatus
+		}
 
 		// set the lastUpdatedTimeStamp
 		lastUpdatedTime = metav1.Time{Time: core.GetCurrentTime(ctx)}
@@ -3206,7 +3216,7 @@ func (c *BackendK8sCache) shouldReportInstanceStatusHeartbeat(
 		return false
 	}
 
-	if time.Since(lastReportedTimeStamp.Time) >= c.periodicInstanceStatusUpdateInterval {
+	if c.instanceStatusHeartbeatDue(lastReportedTimeStamp, core.GetCurrentTime(ctx)) {
 		return true
 	}
 
@@ -3215,13 +3225,51 @@ func (c *BackendK8sCache) shouldReportInstanceStatusHeartbeat(
 	return false
 }
 
+// instanceStatusHeartbeatDue reports whether the periodic report of an instance's unchanged state,
+// last reported at lastReported, is due at now.
+func (c *BackendK8sCache) instanceStatusHeartbeatDue(lastReported *metav1.Time, now time.Time) bool {
+	return c.enablePeriodicInstanceStatusUpdate && lastReported != nil &&
+		now.Sub(lastReported.Time) >= c.periodicInstanceStatusUpdateInterval
+}
+
+// awaitsTaskAcknowledgement reports whether req is a task request in progress that has not been
+// acknowledged, while tasks are acknowledged only after their Pods are scheduled. The
+// acknowledgement worker acknowledges such a request only while it is InstancesInProgress, and the
+// status loop holds back its fulfillment until then, so it must not complete before.
+func (c *BackendK8sCache) awaitsTaskAcknowledgement(req *nvcav2beta1new.ICMSRequest) bool {
+	if req.Spec.Action != common.RequestICMSInstancesForTask && req.Spec.Action != common.TaskCreationAction {
+		return false
+	}
+	switch req.Status.RequestStatus {
+	case nvcav2beta1new.ICMSRequestStatusCachingInProgress, nvcav2beta1new.ICMSRequestStatusPending,
+		nvcav2beta1new.ICMSRequestStatusInProgress, nvcav2beta1new.ICMSRequestStatusInstancesInProgress:
+	default:
+		return false
+	}
+	return req.Status.LastACKTimestamp == nil &&
+		c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.AckTaskRequestAfterPodsScheduled)
+}
+
 func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req *nvcav2beta1new.ICMSRequest) error {
 	log := core.GetLogger(ctx)
 
 	var newReqStatus *nvcav2beta1new.RequestStatus
+	// awaitingAck is set when the request is held in InstancesInProgress until it is acknowledged.
+	awaitingAck := false
 
 	switch c.icmsRequestHelper.AggregateInstanceStatuses(ctx, req) {
 	case AggregatedInstanceStatusSucceeded:
+		if c.awaitsTaskAcknowledgement(req) {
+			// Completes once acknowledged, which the acknowledgement worker does only in InstancesInProgress.
+			if req.Status.RequestStatus == nvcav2beta1new.ICMSRequestStatusInstancesInProgress {
+				// Already held. Writing it again would queue another reconcile of the unchanged request;
+				// the acknowledgement's own status write queues the one that completes it.
+				return nil
+			}
+			newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusInstancesInProgress)
+			awaitingAck = true
+			break
+		}
 		newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusCompleted)
 	case AggregatedInstanceStatusFailed:
 		newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusFailed)
@@ -3258,6 +3306,12 @@ func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req 
 		ss.LastStatusUpdated = &metav1.Time{Time: core.GetCurrentTime(ctx)}
 
 		modify := func(_ context.Context, sr *nvcav2beta1new.ICMSRequest) {
+			if awaitingAck && !c.awaitsTaskAcknowledgement(sr) {
+				// Since req was listed, the request was acknowledged or another writer moved it on, for
+				// example to a failure. Holding it would undo that, and a failed task in InstancesInProgress
+				// would be acknowledged. The next reconcile decides from the stored state.
+				return
+			}
 			sr.Status.RequestStatus = ss.RequestStatus
 			sr.Status.LastStatusUpdated = ss.LastStatusUpdated
 		}

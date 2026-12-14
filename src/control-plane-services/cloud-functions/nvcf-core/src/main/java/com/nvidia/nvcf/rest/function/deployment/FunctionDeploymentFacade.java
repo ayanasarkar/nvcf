@@ -135,13 +135,13 @@ public class FunctionDeploymentFacade {
     }
 
     public UpdateGpuSpecificationResponse updateGpuSpecification(
+            String ncaId,
             FunctionDeploymentEntity deploymentEntity,
             UUID gpuSpecificationId,
             UpdateGpuSpecificationRequest updateGpuSpecRequest,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
-        var ncaId = deploymentEntity.getNcaId();
         var dto = gpuSpecificationService.updateGpuSpecification(
                 deploymentEntity,
                 gpuSpecificationId,

@@ -1015,7 +1015,23 @@ class GrpcInvocationServiceTest extends BaseFunctionInvocationTest {
                              notaryBaseUrl,
                              TEST_FUNCTION_ID,
                              TEST_VERSION_ID_1,
-                             Status.NOT_FOUND)
+                             Status.NOT_FOUND),
+                // Shared function invoked by an authorized party with a token for another function
+                Arguments.of(new InvocationAssertion(TEST_AUTHORIZED_NCA_ID_1,
+                                                     null,
+                                                     null,
+                                                     List.of(BasicFunctionDto.builder()
+                                                             .functionId(TEST_FUNCTION_ID_2)
+                                                             .build()),
+                                                     "test_client_id"),
+                             TEST_AUTHORIZED_NCA_ID_1,
+                             TEST_CLIENT_SUBJECT,
+                             Instant.now(),
+                             nvcfAudience,
+                             notaryBaseUrl,
+                             TEST_FUNCTION_ID,
+                             TEST_VERSION_ID_1,
+                             Status.PERMISSION_DENIED)
         );
     }
 

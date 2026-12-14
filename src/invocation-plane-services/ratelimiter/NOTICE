@@ -140,17 +140,17 @@ License: BSD 3-Clause
 https://github.com/protocolbuffers/protobuf-go
 
 ------------------------------------------------------------------------
-k8s.io/api v0.34.2
+k8s.io/api v0.36.7
 License: Apache License 2.0
 https://github.com/kubernetes/api
 
 ------------------------------------------------------------------------
-k8s.io/apimachinery v0.34.2
+k8s.io/apimachinery v0.36.7
 License: Apache License 2.0
 https://github.com/kubernetes/apimachinery
 
 ------------------------------------------------------------------------
-k8s.io/client-go v0.34.2 (via replace from v11.0.0+incompatible)
+k8s.io/client-go v0.36.7 (via replace from v11.0.0+incompatible)
 License: Apache License 2.0
 https://github.com/kubernetes/client-go
 

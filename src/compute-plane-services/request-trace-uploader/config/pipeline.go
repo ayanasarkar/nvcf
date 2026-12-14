@@ -24,9 +24,9 @@ const (
 	// such as "60s". A deployment sets it to fit the pod's grace period.
 	EnvDrainTimeout = "REQUEST_TRACE_UPLOADER_DRAIN_TIMEOUT"
 	// EnvDrainQuiet is how long the spool must stay still during the
-	// shutdown drain before the uploader runs its final pass, as a duration
-	// such as "10s". The frontend can keep writing for a while after
-	// SIGTERM; "0s" runs the final pass at once.
+	// shutdown drain before it may finish, as a duration such as "10s".
+	// The frontend can keep writing for a while after SIGTERM; "0s" skips
+	// waiting for quiet.
 	EnvDrainQuiet = "REQUEST_TRACE_UPLOADER_DRAIN_QUIET"
 	// EnvDrainMinWait is how long after SIGTERM the drain keeps taking
 	// segments before a quiet spool may end it, as a duration such as "35s".
@@ -36,6 +36,15 @@ const (
 	// EnvMaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded, as a duration such as "6h".
 	EnvMaxJobAge = "REQUEST_TRACE_UPLOADER_MAX_JOB_AGE"
+	// EnvStrandedAutoReleases allows release while the per-destination resend
+	// count is at most N, for up to N+1 resends in total. With N=3, a job
+	// resent once before stranding gets three releases; a direct strand gets
+	// four. Zero disables automatic releases.
+	EnvStrandedAutoReleases = "REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASES"
+	// EnvStrandedAutoReleaseWait is the wait from the durable strand time.
+	EnvStrandedAutoReleaseWait     = "REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASE_WAIT"
+	DefaultStrandedAutoReleases    = 3
+	DefaultStrandedAutoReleaseWait = time.Hour
 	// EnvPendingJobLimit is how long a job may stay pending before it is
 	// treated as one that may have landed and its work is sent again once,
 	// as a duration such as "30m". "0s" turns it off.
@@ -68,7 +77,7 @@ const (
 
 	DefaultDrainTimeout = 60 * time.Second
 	// DefaultDrainQuiet is the default for EnvDrainQuiet. A shorter drain
-	// timeout lowers the default to half the drain, so the final pass keeps
+	// timeout lowers the default to half the drain, so delivery keeps
 	// time to run.
 	DefaultDrainQuiet       = 10 * time.Second
 	DefaultMaxJobAge        = 6 * time.Hour
@@ -222,7 +231,7 @@ func strictDuration(lookup LookupFunc, name string, fallback, minimum, maximum t
 
 // drainQuietValue reads EnvDrainQuiet. A value that is set must be "0s" or
 // shorter than the drain timeout, since the drain stops waiting for quiet
-// that long before its end to keep that time for the final pass.
+// that long before its end to keep that time for pending delivery.
 func drainQuietValue(lookup LookupFunc, drainTimeout time.Duration) (time.Duration, error) {
 	quiet, err := strictDuration(lookup, EnvDrainQuiet, -1, 0, time.Hour)
 	if err != nil {
@@ -238,8 +247,8 @@ func drainQuietValue(lookup LookupFunc, drainTimeout time.Duration) (time.Durati
 }
 
 // drainMinWaitValue reads EnvDrainMinWait. A value above "0s" needs the
-// quiet window on, and the wait plus the quiet window, which the final pass
-// keeps, must fit within the drain timeout.
+// quiet window on. The wait plus the quiet window reserved for delivery
+// must fit within the drain timeout.
 func drainMinWaitValue(lookup LookupFunc, drainTimeout, quiet time.Duration) (time.Duration, error) {
 	wait, err := strictDuration(lookup, EnvDrainMinWait, 0, 0, time.Hour)
 	if err != nil {

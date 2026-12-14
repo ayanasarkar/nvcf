@@ -39,6 +39,7 @@ import (
 	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,8 +106,8 @@ func TestDeleteAllAPIKeysContinuesAfterIndividualFailure(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	c := apikeys.NewClient(&apikeys.Config{ServiceURL: server.URL, JWTToken: "fixture-admin-token"})
-	count := deleteAllKeys(context.Background(), c, []apikeys.APIKey{{ID: "first"}, {ID: "second"}}, "fixture")
-	assert.Equal(t, 1, count)
+	deleted := deleteAllKeys(context.Background(), c, []apikeys.APIKey{{ID: "first"}, {ID: "second"}}, "fixture")
+	assert.Equal(t, map[string]bool{"second": true}, deleted)
 	mu.Lock()
 	actual := append([]string(nil), paths...)
 	mu.Unlock()
@@ -225,6 +226,7 @@ func resetApikeyFlags(t *testing.T) {
 		// A generated Event Ledger key would otherwise leak through the saved
 		// state into later tests that resolve their own API key.
 		GetStateManagerForCurrentCommand().SetEventLedgerAPIKey("", time.Time{})
+		GetStateManagerForCurrentCommand().ClearICMSAPIKey()
 		_ = SaveStateForCurrentCommand()
 	})
 }
@@ -285,6 +287,7 @@ func configureApikeyTest(t *testing.T, srvURL string) {
 	t.Setenv("API_KEYS_SERVICE_ID", "nvcf-test-service-id")
 	t.Setenv("api_keys_nvct_service_id", "nvct-test-service-id")
 	t.Setenv("api_keys_event_ledger_service_id", "event-ledger-test-service-id")
+	t.Setenv("api_keys_icms_service_id", "icms-test-service-id")
 	t.Setenv("API_KEYS_ISSUER_SERVICE", "nvcf-api")
 	t.Setenv("api_keys_nvct_issuer_service", "nvct-api")
 }
@@ -457,11 +460,19 @@ func sliceContains(s []string, v string) bool {
 // by Key-Issuer-Id.
 func fakeAPIKeysListServer(t *testing.T, functionKeys, taskKeys, eventLedgerKeys []string) (*httptest.Server, *apiKeysRecorder) {
 	t.Helper()
+	return fakeAPIKeysListServerWithICMS(t, functionKeys, taskKeys, eventLedgerKeys, nil)
+}
+
+// fakeAPIKeysListServerWithICMS is fakeAPIKeysListServer with keys under the
+// ICMS issuer as well.
+func fakeAPIKeysListServerWithICMS(t *testing.T, functionKeys, taskKeys, eventLedgerKeys, icmsKeys []string) (*httptest.Server, *apiKeysRecorder) {
+	t.Helper()
 	rec := &apiKeysRecorder{}
 	keysByServiceID := map[string][]string{
 		"nvcf-test-service-id":         functionKeys,
 		"nvct-test-service-id":         taskKeys,
 		"event-ledger-test-service-id": eventLedgerKeys,
+		"icms-test-service-id":         icmsKeys,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		issuer := r.Header.Get("Key-Issuer-Service")
@@ -536,6 +547,7 @@ func TestApikeyRevoke_TriesEachIssuer(t *testing.T) {
 		{"function", "nvcf-test-service-id", []string{"nvcf-test-service-id"}},
 		{"task", "nvct-test-service-id", []string{"nvcf-test-service-id", "nvct-test-service-id"}},
 		{"event-ledger", "event-ledger-test-service-id", []string{"nvcf-test-service-id", "nvct-test-service-id", "event-ledger-test-service-id"}},
+		{"icms", "icms-test-service-id", []string{"nvcf-test-service-id", "nvct-test-service-id", "event-ledger-test-service-id", "icms-test-service-id"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts []string
@@ -570,7 +582,7 @@ func TestApikeyRevoke_TriesEachIssuer(t *testing.T) {
 
 func TestApikeyRevoke_StopsOnNon404(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
-		for stopAt := 1; stopAt <= 3; stopAt++ {
+		for stopAt := 1; stopAt <= 4; stopAt++ {
 			t.Run(fmt.Sprintf("status=%d/issuer=%d", status, stopAt), func(t *testing.T) {
 				var attempts int
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -601,7 +613,7 @@ func TestApikeyRevoke_NotFoundUnderAllIssuers(t *testing.T) {
 	err := runRevokeAPIKey(nil, []string{"missing"})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, apikeys.ErrKeyNotFound))
-	assert.Contains(t, err.Error(), "function, task or event-ledger")
+	assert.Contains(t, err.Error(), "function, task, event-ledger or icms")
 }
 
 func TestApikeyList_EmptyJSONIsArray(t *testing.T) {
@@ -1101,6 +1113,7 @@ func seedSavedAPIKeys(t *testing.T) {
 	sm.SetTokens("admin-token", "nvapi-fn", exp, exp)
 	sm.SetNVCTAPIKey("nvapi-task", exp)
 	sm.SetEventLedgerAPIKey("nvapi-el", exp)
+	sm.SetICMSAPIKey("nvapi-icms", "icms-1", exp)
 	require.NoError(t, SaveStateForCurrentCommand())
 }
 
@@ -1111,6 +1124,7 @@ func assertSavedAPIKeysCleared(t *testing.T) {
 	assert.Empty(t, st.APIKey)
 	assert.Empty(t, st.NVCTAPIKey)
 	assert.Empty(t, st.EventLedgerAPIKey)
+	assert.Empty(t, st.ICMSAPIKey)
 }
 
 func TestApikeyClear_ClearsAllSavedKeys(t *testing.T) {
@@ -1128,7 +1142,7 @@ func TestApikeyClear_ClearsAllSavedKeys(t *testing.T) {
 
 func TestApikeyClearAll_ClearsAllSavedKeys(t *testing.T) {
 	resetApikeyFlags(t)
-	srv, _ := fakeAPIKeysListServer(t, []string{"fn-1"}, []string{"task-1"}, nil)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, []string{"task-1"}, nil, []string{"icms-1"})
 	configureApikeyTest(t, srv.URL)
 	seedSavedAPIKeys(t)
 
@@ -1141,7 +1155,7 @@ func TestApikeyClearAll_ClearsAllSavedKeys(t *testing.T) {
 
 func TestApikeyClearAll_JSONClearsAllSavedKeys(t *testing.T) {
 	resetApikeyFlags(t)
-	srv, _ := fakeAPIKeysListServer(t, []string{"fn-1"}, []string{"task-1"}, nil)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, []string{"task-1"}, nil, []string{"icms-1"})
 	configureApikeyTest(t, srv.URL)
 	seedSavedAPIKeys(t)
 
@@ -1167,7 +1181,7 @@ func TestApikeyClearAll_JSONClearsAllSavedKeys(t *testing.T) {
 	start := bytes.Index(buf.Bytes(), []byte("\n{"))
 	require.GreaterOrEqual(t, start, 0, "no JSON object in output: %q", buf.String())
 	require.NoError(t, json.Unmarshal(buf.Bytes()[start:], &out))
-	assert.Equal(t, 2, out.Deleted)
+	assert.Equal(t, 3, out.Deleted)
 	assertSavedAPIKeysCleared(t)
 }
 
@@ -1207,7 +1221,7 @@ func TestApikeyShow_ListsAllSavedKeys(t *testing.T) {
 	for _, k := range out.Keys {
 		got[k.Service] = k.APIKey
 	}
-	assert.Equal(t, map[string]string{"function": "nvapi-fn", "task": "nvapi-task", "event-ledger": "nvapi-el"}, got)
+	assert.Equal(t, map[string]string{"function": "nvapi-fn", "task": "nvapi-task", "event-ledger": "nvapi-el", "icms": "nvapi-icms"}, got)
 }
 
 func TestApikeyShowAndClearBranches(t *testing.T) {
@@ -1305,6 +1319,362 @@ func TestApikeyShowAndClearBranches(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, tc.run)
 	}
+}
+
+// --- ICMS keys ----------------------------------------------------------------
+
+// ICMS accepts only keys issued for its own audience, so the key must name the
+// ICMS service ID and carry an account-clusters policy with cluster_listing.
+func TestApikeyGenerate_ICMSUsesICMSAudienceAndPolicy(t *testing.T) {
+	resetApikeyFlags(t)
+	var issuer, issuerID string
+	var payload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/keys", r.URL.Path)
+		issuer = r.Header.Get("Key-Issuer-Service")
+		issuerID = r.Header.Get("Key-Issuer-Id")
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"icms-key-id","value":"nvapi-icms-key"}`))
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	exp := time.Now().Add(time.Hour)
+	GetStateManagerForCurrentCommand().SetTokens("admin-token", "nvapi-existing-function-key", exp, exp)
+	require.NoError(t, SaveStateForCurrentCommand())
+
+	apikeyFor = "icms"
+	apikeyExpiresIn = "1h"
+
+	out := captureGenerateJSON(t)
+
+	assert.Equal(t, "nvcf-api", issuer)
+	assert.Equal(t, "icms-test-service-id", issuerID)
+	assert.Equal(t, []interface{}{"icms-test-service-id"}, payload["audience_service_ids"])
+	policies := payload["authorizations"].(map[string]interface{})["policies"].([]interface{})
+	require.Len(t, policies, 1)
+	policy := policies[0].(map[string]interface{})
+	assert.Equal(t, "icms-test-service-id", policy["aud"])
+	assert.Equal(t, []interface{}{"cluster_listing"}, policy["scopes"])
+	assert.Equal(t, []interface{}{map[string]interface{}{"id": "*", "type": "account-clusters"}}, policy["resources"])
+
+	keys := out["keys"].([]interface{})
+	require.Len(t, keys, 1)
+	assert.Equal(t, "icms", keys[0].(map[string]interface{})["service"])
+	st := GetCurrentState()
+	assert.Equal(t, "nvapi-icms-key", st.ICMSAPIKey)
+	assert.Equal(t, "icms-key-id", st.ICMSAPIKeyID, "the key ID lets delete and revoke forget the saved key")
+	assert.NotEmpty(t, st.ICMSAPIKeyBinding)
+	assert.Equal(t, "nvapi-existing-function-key", st.APIKey, "an ICMS key must not replace the function key")
+}
+
+// Deleting or revoking the saved ICMS key also removes it from state, so
+// cluster list falls back to the admin token instead of sending a revoked key.
+func TestApikeyDeleteAndRevoke_ForgetSavedICMSKey(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		run      func(*cobra.Command, []string) error
+		issuerID string
+		keyID    string
+		wantKept bool
+	}{
+		{"delete the saved ICMS key", runDeleteAPIKey, "icms-test-service-id", "icms-1", false},
+		{"revoke the saved ICMS key", runRevokeAPIKey, "icms-test-service-id", "icms-1", false},
+		{"delete another ICMS key", runDeleteAPIKey, "icms-test-service-id", "icms-2", true},
+		{"delete a key of another issuer with the same ID", runDeleteAPIKey, "nvcf-test-service-id", "icms-1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete || r.Header.Get("Key-Issuer-Id") != tc.issuerID {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(srv.Close)
+			configureApikeyTest(t, srv.URL)
+			seedSavedAPIKeys(t)
+			deleteForce = true
+			t.Cleanup(func() { deleteForce = false })
+
+			require.NoError(t, tc.run(nil, []string{tc.keyID}))
+
+			require.NoError(t, LoadStateForCurrentCommand())
+			st := GetCurrentState()
+			if tc.wantKept {
+				assert.Equal(t, "nvapi-icms", st.ICMSAPIKey)
+				assert.Equal(t, "icms-1", st.ICMSAPIKeyID)
+			} else {
+				assert.Empty(t, st.ICMSAPIKey)
+				assert.Empty(t, st.ICMSAPIKeyID)
+			}
+			assert.Equal(t, "admin-token", st.Token)
+			assert.Equal(t, "nvapi-fn", st.APIKey, "other saved keys are kept")
+		})
+	}
+}
+
+func TestApikeyGenerate_ValidateICMSKeyUsesICMSAudience(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, _, audiences := fakeAPIKeysServer(t)
+	configureApikeyTest(t, srv.URL)
+
+	apikeyFor = "icms"
+	apikeyValidate = true
+	apikeyExpiresIn = "1h"
+
+	require.NoError(t, runAPIKeyGenerate(nil, nil))
+
+	require.Len(t, *audiences, 1, "expected one introspect call")
+	assert.Equal(t, "icms-test-service-id", (*audiences)[0])
+}
+
+func TestApikeyList_CoversICMSKeys(t *testing.T) {
+	srv, rec := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, nil, nil, []string{"icms-1"})
+	configureApikeyTest(t, srv.URL)
+
+	out := captureListJSON(t)
+
+	assert.Contains(t, rec.listServiceIDs, "icms-test-service-id", "list should query the ICMS ServiceID")
+	services := map[string]string{}
+	for _, k := range out["keys"].([]interface{}) {
+		entry := k.(map[string]interface{})
+		services[entry["id"].(string)] = entry["service"].(string)
+	}
+	assert.Equal(t, map[string]string{"fn-1": "function", "icms-1": "icms"}, services)
+}
+
+// A stack that predates ICMS API keys may reject the ICMS issuer. list must
+// still show the other keys rather than fail.
+func TestApikeyList_SkipsICMSIssuerErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Key-Issuer-Id") == "icms-test-service-id" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"detail":"Caller service not registered","status":400}`))
+			return
+		}
+		keys := []map[string]string{}
+		if r.Header.Get("Key-Issuer-Id") == "nvcf-test-service-id" {
+			keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	// As the root command does for --json, so the skip warning goes nowhere
+	// near the JSON on stdout.
+	logging.SetJSONOutput(true)
+	t.Cleanup(func() { logging.SetJSONOutput(false) })
+
+	out := captureListJSON(t)
+
+	keys := out["keys"].([]interface{})
+	require.Len(t, keys, 1)
+	assert.Equal(t, "fn-1", keys[0].(map[string]interface{})["id"])
+}
+
+func TestApikeyClearAll_DeletesICMSKeys(t *testing.T) {
+	srv, rec := fakeAPIKeysListServerWithICMS(t, nil, nil, nil, []string{"icms-1"})
+	configureApikeyTest(t, srv.URL)
+
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	assert.Contains(t, rec.listServiceIDs, "icms-test-service-id", "clear-all should list ICMS keys")
+	assert.Equal(t, []string{"icms-1"}, rec.deletedIDs)
+}
+
+func TestApikeyDelete_FallsBackToICMSIssuer(t *testing.T) {
+	srv, rec := fakeAPIKeysListServerWithICMS(t, nil, nil, nil, []string{"icms-1"})
+	configureApikeyTest(t, srv.URL)
+
+	deleteForce = true
+	t.Cleanup(func() { deleteForce = false })
+
+	require.NoError(t, runDeleteAPIKey(nil, []string{"icms-1"}))
+
+	assert.Equal(t, []string{"icms-1"}, rec.deletedIDs, "ICMS key should be deleted via the ICMS issuer")
+}
+
+// fakeAPIKeysServerFailingICMSList serves list and delete for the function
+// issuer and answers the ICMS issuer's list with the given status and body.
+func fakeAPIKeysServerFailingICMSList(t *testing.T, status int, body string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch {
+		case r.Method == http.MethodGet && issuerID == "icms-test-service-id":
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodGet:
+			keys := []map[string]string{}
+			if issuerID == "nvcf-test-service-id" {
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/v1/keys/"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &deleted
+}
+
+// A stack that predates ICMS API keys rejects the ICMS issuer as unregistered.
+// clear-all skips it and still deletes the other keys.
+func TestApikeyClearAll_SkipsUnregisteredICMSIssuer(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, deleted := fakeAPIKeysServerFailingICMSList(t, http.StatusBadRequest, `{"detail":"Caller service not registered","status":400}`)
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	assert.Equal(t, []string{"fn-1"}, *deleted)
+	st := GetCurrentState()
+	assert.Empty(t, st.APIKey, "the function issuer was emptied, so its saved key is cleared")
+	assert.Equal(t, "nvapi-icms", st.ICMSAPIKey, "a skipped issuer confirmed nothing, so its saved key is kept")
+}
+
+// Any other ICMS listing failure must stop clear-all before it deletes keys or
+// clears saved ones, or a live ICMS key would be dropped from state while it
+// still works on the server.
+func TestApikeyClearAll_StopsOnICMSListError(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, deleted := fakeAPIKeysServerFailingICMSList(t, http.StatusInternalServerError, "upstream unavailable")
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	err := runClearAllAPIKeys(nil, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to list ICMS API keys")
+	assert.Empty(t, *deleted, "no key may be deleted after the ICMS listing failed")
+	assert.Equal(t, "nvapi-icms", GetCurrentState().ICMSAPIKey, "saved keys must be kept")
+}
+
+// When an ICMS key's deletion fails, clear-all must keep the saved ICMS key,
+// which may still be valid, while clearing the keys whose issuer was emptied.
+func TestApikeyClearAll_KeepsSavedKeyWhoseDeletionFailed(t *testing.T) {
+	resetApikeyFlags(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch r.Method {
+		case http.MethodGet:
+			keys := []map[string]string{}
+			switch issuerID {
+			case "nvcf-test-service-id":
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			case "icms-test-service-id":
+				keys = append(keys, map[string]string{"id": "icms-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case http.MethodDelete:
+			if issuerID == "icms-test-service-id" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	st := GetCurrentState()
+	assert.Equal(t, "admin-token", st.Token)
+	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
+	assert.Empty(t, st.NVCTAPIKey)
+	assert.Equal(t, "nvapi-icms", st.ICMSAPIKey, "the ICMS key deletion failed, so its saved copy is kept")
+}
+
+// clear-all reloads state after deleting. A new ICMS key that another command
+// saved after the listing was never deleted, so it must be kept.
+func TestApikeyClearAll_KeepsICMSKeySavedAfterTheListing(t *testing.T) {
+	resetApikeyFlags(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch r.Method {
+		case http.MethodGet:
+			keys := []map[string]string{}
+			switch issuerID {
+			case "nvcf-test-service-id":
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			case "icms-test-service-id":
+				keys = append(keys, map[string]string{"id": "icms-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case http.MethodDelete:
+			if issuerID == "icms-test-service-id" {
+				// Another command saves a new ICMS key to the state file while
+				// clear-all runs. It uses its own state manager, as a separate
+				// CLI process would, so only a reload lets clear-all see it.
+				other := state.NewStateManager()
+				assert.NoError(t, other.Load())
+				other.SetICMSAPIKey("nvapi-icms-new", "icms-2", time.Now().Add(time.Hour))
+				assert.NoError(t, other.Save())
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	// Point the default state manager at this test's HOME so the other
+	// manager above writes the same state file clear-all reads.
+	orig := state.DefaultStateManager
+	state.ResetDefaultStateManager()
+	t.Cleanup(func() { state.DefaultStateManager = orig })
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	st := GetCurrentState()
+	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
+	assert.Equal(t, "nvapi-icms-new", st.ICMSAPIKey, "a key saved after the listing was not deleted")
+	assert.Equal(t, "icms-2", st.ICMSAPIKeyID)
+
+	persisted := state.NewStateManager()
+	require.NoError(t, persisted.Load())
+	assert.Equal(t, "nvapi-icms-new", persisted.GetState().ICMSAPIKey, "clear-all must not save stale state over the new key")
+}
+
+// A saved ICMS key from before key IDs were saved has no ID, so clear-all
+// clears it when every listed ICMS key was deleted.
+func TestApikeyClearAll_ClearsSavedICMSKeyWithoutID(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, nil, nil, []string{"icms-1"})
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	sm := GetStateManagerForCurrentCommand()
+	sm.SetICMSAPIKey("nvapi-icms", "", time.Now().Add(time.Hour))
+	require.NoError(t, SaveStateForCurrentCommand())
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	assert.Empty(t, GetCurrentState().ICMSAPIKey)
 }
 
 func TestGetConfigValueWithDefaultPriority(t *testing.T) {
@@ -1567,7 +1937,8 @@ func TestAPIKeyMutationConfirmationsAndLocalFailures(t *testing.T) {
 						wantDeletes = 1
 					}
 				} else if action == "clear all" && mode != "decline" && mode != "server failure" {
-					wantDeletes = 3
+					// One listed key for each issuer: function, task, Event Ledger, and ICMS.
+					wantDeletes = 4
 				}
 				assert.Equal(t, wantDeletes, deletes.Load(), "confirmation must control actual DELETE requests")
 				if mode == "json" {

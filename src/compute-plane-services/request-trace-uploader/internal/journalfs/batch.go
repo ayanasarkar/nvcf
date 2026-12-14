@@ -277,8 +277,9 @@ func (s *Store) MarkBatchAmbiguous(batchID, errorClass string) error {
 	})
 }
 
-// MarkBatchStranded records a job that stayed non-terminal past its maximum
-// age. Its members are kept and it is never resubmitted automatically.
+// MarkBatchStranded pins a job and sets UpdatedAt as its strand time.
+// Polling and settlement leave that time intact, so automatic release waits
+// survive restarts. A late success or ReleaseStranded ends the strand.
 func (s *Store) MarkBatchStranded(batchID string) error {
 	return s.updateBatch(batchID, func(b *journal.Batch) error {
 		return batchTransition(b, journal.StateStranded)
@@ -344,14 +345,15 @@ func (s *Store) ReleaseForResend(batchID string) error {
 	})
 }
 
-// ReleaseStranded is an operator's release of a stranded batch for one
-// more send: it counts a resend on every member and releases the batch, as
-// ReleaseForResend does. It is the one move out of Stranded besides a late
-// success, applied here outside the transition table so that no automatic
-// path can make it. A batch that is not stranded is refused and left as it
-// is, so a repeated request changes nothing. A crash before the release is
-// written leaves the batch stranded with nothing counted, and a crash after
-// it is settled as ReleaseForResend describes.
+// ReleaseStranded releases a stranded batch for one more send, either by
+// operator request or after the service checks automatic-release eligibility.
+// It counts one resend per member in the write that frees that member, as
+// ReleaseForResend does. Eligibility and pacing belong to the caller.
+//
+// This move stays outside the transition table. A batch that is not stranded
+// is refused, so a repeated request changes nothing. A crash before the
+// release record leaves the batch stranded with nothing counted. After that
+// record, SettleBatches or Recover finishes the members exactly once.
 func (s *Store) ReleaseStranded(batchID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -531,4 +533,23 @@ func inFlightTarget(seg *journal.Segment) journal.State {
 		target = journal.StateConfirmed
 	}
 	return target
+}
+
+// CountStrandedBefore counts in place, without copying or sorting batches.
+// Exemptions expire strictly after their deadline. The caller must keep the
+// exemption map stable during this call.
+func (s *Store) CountStrandedBefore(cutoff, now time.Time, exemptUntil map[string]time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, b := range s.batches {
+		if b.State != journal.StateStranded || !b.UpdatedAt.Before(cutoff) {
+			continue
+		}
+		if until, ok := exemptUntil[b.ID]; ok && !now.After(until) {
+			continue
+		}
+		count++
+	}
+	return count
 }

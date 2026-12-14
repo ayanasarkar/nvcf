@@ -135,8 +135,9 @@ type fakeJob struct {
 func NewFake() *Fake {
 	return &Fake{
 		caps: backend.Capabilities{
-			AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-			Exports:         true,
+			ConcurrentDestinations: true,
+			AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+			Exports:                true,
 		},
 		byID: map[string]*fakeJob{},
 	}

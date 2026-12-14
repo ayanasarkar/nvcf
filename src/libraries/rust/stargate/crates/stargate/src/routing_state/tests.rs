@@ -3851,3 +3851,84 @@ fn capacity_domain_read_never_misses_a_running_request() {
 
     assert_eq!(reader.join().expect("reader thread panicked"), 0);
 }
+
+#[test]
+fn connection_rtt_is_needed_only_for_active_routes() {
+    fn model(status: InferenceServerStatus, stats: bool) -> InferenceServerModelRegistration {
+        InferenceServerModelRegistration {
+            stats: stats.then(ModelStats::default),
+            status: status as i32,
+        }
+    }
+    for (case, reverse_tunnel, reverse_connected, models, uses_rtt) in [
+        (
+            "direct active",
+            false,
+            false,
+            vec![model(Active, true)],
+            true,
+        ),
+        (
+            "reverse active on a connected tunnel",
+            true,
+            true,
+            vec![model(Active, true)],
+            true,
+        ),
+        (
+            "reverse active before its tunnel connects",
+            true,
+            false,
+            vec![model(Active, true)],
+            false,
+        ),
+        (
+            "active without stats",
+            false,
+            false,
+            vec![model(Active, false)],
+            false,
+        ),
+        ("inactive", false, false, vec![model(Inactive, true)], false),
+        (
+            "unknown status",
+            false,
+            false,
+            vec![model(InferenceServerStatus::Unknown, true)],
+            false,
+        ),
+        ("no models", false, false, vec![], false),
+        (
+            "one active among others",
+            false,
+            false,
+            vec![
+                model(Inactive, true),
+                model(Active, false),
+                model(Active, true),
+            ],
+            true,
+        ),
+    ] {
+        let identity = RegistrationIdentity {
+            inference_server_id: "rtt-use".to_owned(),
+            cluster_id: "rtt-use".to_owned(),
+            inference_server_url: "quic://127.0.0.1:1".to_owned(),
+            routing_key: None,
+            reverse_tunnel,
+        };
+        let update = InferenceServerRegistration {
+            models: models
+                .into_iter()
+                .enumerate()
+                .map(|(index, model)| (format!("model-{index}"), model))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_uses_connection_rtt(&identity, &update, reverse_connected),
+            uses_rtt,
+            "{case}"
+        );
+    }
+}

@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NvSnap health alerts: harm to workloads, captures that stopped happening,
+# and missing data. templates/prometheus-rules.yaml renders them as their
+# own PrometheusRule, nvsnap-health, wherever it renders nvsnap;
+# prometheus-rules.test.yaml unit-tests them with prometheus-rules.yaml
+# (files/test-rules.sh runs promtool). Each alert's runbook entry is
+# docs/operate/RUNBOOK.md#<alert name, lower case>.
+#
+# <SRE: severity> and <SRE: routing label> are placeholders, not values:
+# which of these page, at what severity and through which routing label is
+# NVCF SRE's decision, after a week's back-test gives each alert an expected
+# fire count.
+#
+# The series they read are created at zero for every label value when the
+# agent starts (internal/metrics/health.go), so increase() counts the first
+# event and absent() means no agent exports them at all.
+groups:
+  - name: nvsnap.harm
+    rules:
+      # An event counter: quiet on missing data. NvsnapHarmMetricMissing
+      # covers that.
+      - alert: NvsnapHarm
+        expr: sum by (kind) (increase(nvsnap_harm_events_total[1h])) > 0
+        labels:
+          # <SRE: routing label>
+          severity: "<SRE: severity>"
+          service: nvsnap
+        annotations:
+          summary: "NvSnap hurt a workload in the last hour: {{ $labels.kind }}."
+          description: >-
+            gpushare_failed: a pod never started under the GPU library and
+            its configuration now starts without it. source_replaced: a
+            failed capture left its running instance unusable and its pods
+            were replaced, cold. hold_expired: a pod was held out of
+            service for a capture until the hold limit.
+          runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapharm
+      # Agents are scraped, but none exports the harm counter (seeded at
+      # start): an agent bundle without it, or a broken export.
+      - alert: NvsnapHarmMetricMissing
+        expr: absent(nvsnap_harm_events_total) and on() (count(up{job="nvsnap-agent"} == 1) > 0)
+        for: 15m
+        labels:
+          # <SRE: routing label>
+          severity: "<SRE: severity>"
+          service: nvsnap
+        annotations:
+          summary: NvSnap agents are scraped but none exports nvsnap_harm_events_total.
+          description: >-
+            The agents run a bundle that predates the harm counter, or its
+            export is broken: NvsnapHarm cannot fire meanwhile.
+          runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapharmmetricmissing
+      # A latency SLO: quiet on missing data. The hold limit is 66 minutes
+      # (3960 s, internal/agent/capture_hold.go captureHoldLimit); the
+      # histogram has buckets at 3960, 4200 and 7200 so the quantile can
+      # pass it, and holds under it stay under it.
+      - alert: NvsnapHoldLong
+        expr: histogram_quantile(0.99, sum by (le) (rate(nvsnap_capture_hold_seconds_bucket[6h]))) > 3960
+        labels:
+          # <SRE: routing label>
+          severity: "<SRE: severity>"
+          service: nvsnap
+        annotations:
+          summary: "The p99 NvSnap capture hold over 6 hours is {{ $value | humanizeDuration }}, past the 66-minute limit."
+          description: >-
+            Warm pods are being held out of service for captures until the
+            hold limit releases them, rather than by a capture or a decision.
+          runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapholdlong
+
+  - name: nvsnap.coverage
+    rules:
+      # Cold GPU pods started, yet no CRIU capture was made or verified in
+      # 24 hours. Only a positive increase counts as a capture: an empty
+      # increase (no such series in the window, or a series with a single
+      # sample there) reads as zero. A capture counted by an agent that has
+      # since restarted (its series gone stale) still counts while two of
+      # its samples are in the window. Refusals, failures and cachedir
+      # captures are not captures.
+      - alert: NvsnapNoCapture24h
+        expr: |-
+          (sum(increase(nvsnap_pod_ready_seconds_count{method="cold"}[24h])) > 0)
+          and on()
+          (
+            (
+              sum(increase(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h]))
+              or on()
+              vector(0)
+            ) == 0
+          )
+        for: 30m
+        labels:
+          # <SRE: routing label>
+          severity: "<SRE: severity>"
+          service: nvsnap
+        annotations:
+          summary: GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.
+          description: >-
+            Pods admitted by NvSnap started cold in the last 24 hours, and no
+            CRIU capture was captured or verified: every capture was
+            refused, failed or not tried.
+          runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+      # An agent leads the inventory, but exports no record counts: its
+      # scans of the records never succeeded.
+      - alert: NvsnapRecordsMissing
+        expr: absent(nvsnap_group_records) and on() (max(nvsnap_inventory_leader) == 1)
+        for: 15m
+        labels:
+          # <SRE: routing label>
+          severity: "<SRE: severity>"
+          service: nvsnap
+        annotations:
+          summary: The NvSnap inventory leader exports no capture-record counts.
+          description: >-
+            An agent holds the inventory Lease but has not exported
+            nvsnap_group_records for 15 minutes: its scans of the capture
+            records fail, or its bundle predates the series.
+          runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnaprecordsmissing

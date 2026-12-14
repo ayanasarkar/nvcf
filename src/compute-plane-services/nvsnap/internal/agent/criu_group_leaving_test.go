@@ -106,7 +106,7 @@ func TestDeleteInstance_ReplacementAdmittedBeforeSiblingDelete(t *testing.T) {
 	}
 	t.Cleanup(func() { deleteMember = prev })
 
-	c.deleteInstance(context.Background(), "k1", "t0", members, c.a.log.WithField("t", 1))
+	c.deleteInstance(context.Background(), "k1", "t0", members, nil, c.a.log.WithField("t", 1))
 
 	if !got {
 		t.Errorf("rank 0's replacement, admitted before rank 1's delete was accepted, starts cold: %s", why)
@@ -156,7 +156,7 @@ func TestCommitCapture_ListsLeavingBeforeFirstDelete(t *testing.T) {
 	t.Cleanup(func() { deleteMember = prev })
 	published := false
 
-	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { published = true }, c.a.log.WithField("t", 1))
+	c.commitCapture(ctx, "k1", "t0", data, members, nil, false, func() { published = true }, c.a.log.WithField("t", 1))
 
 	if !published {
 		t.Error("the capture to verify was not published")
@@ -206,7 +206,7 @@ func TestCommitCapture_StoppedFailureDeletesWithoutRecordRead(t *testing.T) {
 	t.Cleanup(func() { deleteMember = prev })
 	data := map[string]string{"state": criuGroupStateFailed, "reason": "dump failed", "startedAt": "t0"}
 
-	c.commitCapture(ctx, "k1", "t0", data, members, true, func() { t.Error("a failed capture was published") }, c.a.log.WithField("t", 1))
+	c.commitCapture(ctx, "k1", "t0", data, members, nil, true, func() { t.Error("a failed capture was published") }, c.a.log.WithField("t", 1))
 
 	if readsBeforeDelete != 0 {
 		t.Errorf("%d group record read(s) before the first delete, want none", readsBeforeDelete)
@@ -241,7 +241,7 @@ func TestCommitCapture_StaleCommitKeepsNewerListing(t *testing.T) {
 		"startedAt": "t0", "checkpoint.0": "old0", "checkpoint.1": "old1"}
 	published := false
 
-	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { published = true }, c.a.log.WithField("t", 1))
+	c.commitCapture(ctx, "k1", "t0", data, members, nil, false, func() { published = true }, c.a.log.WithField("t", 1))
 
 	if published {
 		t.Error("a capture whose commit was rejected was published")
@@ -280,7 +280,7 @@ func TestDeleteInstance_ListsLeavingOnlyOnVerifyingRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	c.deleteInstance(ctx, "k1", "t0", members, c.a.log.WithField("t", 1))
+	c.deleteInstance(ctx, "k1", "t0", members, nil, c.a.log.WithField("t", 1))
 	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestDeleteInstance_ListsLeavingOnlyOnVerifyingRecord(t *testing.T) {
 func TestDeleteInstance_ListsLeavingOnlyOnOwnCapture(t *testing.T) {
 	c, kc, members := capturedInstance(t)
 	ctx := context.Background()
-	c.deleteInstance(ctx, "k1", "t-other", members, c.a.log.WithField("t", 1))
+	c.deleteInstance(ctx, "k1", "t-other", members, nil, c.a.log.WithField("t", 1))
 	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)

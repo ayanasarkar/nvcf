@@ -147,6 +147,10 @@ struct Args {
     /// Delay /health responses to create deterministic RTT differences in tests
     #[arg(long, default_value_t = 0, value_name = "MS")]
     health_delay_ms: u64,
+    /// Stop answering /health this many milliseconds after startup, so the
+    /// backend becomes routable first and its health probes hang later
+    #[arg(long, value_name = "MS")]
+    health_hang_after_ms: Option<u64>,
     /// Mock KV-cache capacity in tokens. Legacy model: the total, and 0
     /// disables cache tracking. Batched engine: each worker's capacity, and 0
     /// uses the engine default
@@ -508,6 +512,8 @@ struct AppState {
     prefill_tokens_per_s: f64,
     request_slots: Option<Arc<Semaphore>>,
     health_delay: Duration,
+    /// When /health stops answering.
+    health_hangs_at: Option<tokio::time::Instant>,
     kv_cache: Arc<Mutex<kv_cache::KvCacheState>>,
     /// Batched engine; `None` selects the legacy timing model.
     engine: Option<engine_driver::EngineDriver>,
@@ -558,6 +564,9 @@ async fn main() -> Result<()> {
         request_slots: (behavior.max_concurrent_requests > 0)
             .then(|| Arc::new(Semaphore::new(behavior.max_concurrent_requests))),
         health_delay: Duration::from_millis(args.health_delay_ms),
+        health_hangs_at: args
+            .health_hang_after_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms)),
         kv_cache: Arc::new(Mutex::new(kv_cache::KvCacheState::new(
             behavior.kv_cache_capacity_tokens,
         ))),

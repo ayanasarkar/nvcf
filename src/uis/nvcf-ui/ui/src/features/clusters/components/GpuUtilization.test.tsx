@@ -20,16 +20,18 @@ import { describe, expect, it } from "vitest";
 import { GpuUtilization } from "./GpuUtilization";
 
 describe("GpuUtilization", () => {
-	it("derives used/capacity and percentage from availability", () => {
+	it("shows GPUs in use out of capacity", () => {
 		render(
 			<GpuUtilization name="H100" usage={{ capacity: 10, available: 4 }} />,
 		);
-		// used = capacity - available = 6; pct = 60%.
+		const meter = screen.getByRole("meter", { name: "H100" });
+		expect(meter).toHaveAttribute("value", "6");
+		expect(meter).toHaveAttribute("max", "10");
 		expect(screen.getByText("6/10 GPUs")).toBeInTheDocument();
 		expect(screen.getByText("60%")).toBeInTheDocument();
 	});
 
-	it("renders 0% when capacity is zero (no divide-by-zero)", () => {
+	it("shows 0% for a cluster with no GPU capacity", () => {
 		render(
 			<GpuUtilization name="H100" usage={{ capacity: 0, available: 0 }} />,
 		);

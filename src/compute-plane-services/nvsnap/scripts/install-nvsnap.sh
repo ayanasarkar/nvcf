@@ -23,7 +23,11 @@
 # cert-manager.
 #
 # Usage:
-#   ./scripts/install-nvsnap.sh                       # full install (webhook on)
+#   ./scripts/install-nvsnap.sh --data-root /var/lib/kubelet/nvsnap   # full install (webhook on)
+#
+# --data-root (agent.dataRoot) is required: the node directory all nvsnap data
+# lives under. Check the nodes' disks first (docs/operate/INSTALL.md, Node data
+# paths); it must not be the container runtime's image filesystem.
 #   ./scripts/install-nvsnap.sh --without-webhook     # skip cert-manager + webhook
 #   ./scripts/install-nvsnap.sh --namespace my-nvsnap   # custom namespace
 #   ./scripts/install-nvsnap.sh --dry-run             # render manifests, don't apply
@@ -46,8 +50,9 @@ while [ "$#" -gt 0 ]; do
         --with-webhook)    WITH_WEBHOOK=true; shift ;;  # back-compat no-op (default)
         --dry-run)      DRY_RUN=true; shift ;;
         --set)          EXTRA_HELM_ARGS+=(--set "$2"); shift 2 ;;
+        --data-root)    EXTRA_HELM_ARGS+=(--set "agent.dataRoot=$2"); shift 2 ;;
         -h|--help)
-            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's|^# \?||'
+            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's|^# \?||'
             exit 0
             ;;
         *)
@@ -63,6 +68,26 @@ done
 step() { echo; echo "===> $*"; }
 info() { echo "     $*"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# Render the chart with the given values before touching the cluster: any
+# render failure (agent.dataRoot missing, a data path on the runtime's image
+# storage, chart dependencies not built, ...) stops here, not after the
+# namespace, the pull secret and cert-manager. The per-path keys alone are
+# accepted, as by the chart.
+check_render() {
+    local out
+    out=$(helm template nvsnap "$CHART_DIR" "${EXTRA_HELM_ARGS[@]}" 2>&1 >/dev/null) && return 0
+    if grep -qE 'agent\.dataRoot|agent\.hostPaths|agent\.nodeModelCache\.root' <<<"$out"; then
+        fail "$out
+pass --data-root DIR (or --set agent.dataRoot=DIR); see docs/operate/INSTALL.md, Node data paths"
+    fi
+    if grep -q 'missing in charts/' <<<"$out"; then
+        fail "$out
+run: helm dependency build $CHART_DIR"
+    fi
+    fail "the chart does not render with these values:
+$out"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -84,6 +109,7 @@ case "$helm_version" in
 esac
 
 [ -d "$CHART_DIR" ] || fail "chart directory not found at $CHART_DIR (run from a nvsnap repo checkout)"
+check_render
 
 # ─── 2. Cluster + GPU node detection ───────────────────────────────────
 

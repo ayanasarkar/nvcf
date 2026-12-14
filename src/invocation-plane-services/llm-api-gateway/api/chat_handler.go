@@ -218,6 +218,7 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 		return err
 	}
 
+	shouldHideUsage := !hasClientUsageOptIn(request)
 	interval := h.streamHeartbeatInterval()
 	var heartbeat *time.Ticker
 	var heartbeatCh <-chan time.Time
@@ -260,9 +261,12 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 			continue
 		}
 
-		payload, err := clientChatChunkPayload(event, responseModel)
+		payload, err := clientChatChunkPayload(event, responseModel, shouldHideUsage)
 		if err != nil {
 			return err
+		}
+		if payload == nil {
+			continue
 		}
 
 		if _, err := c.Response().Write([]byte("data: ")); err != nil {
@@ -379,13 +383,34 @@ func (h *OpenAIChatHandlers) wrapStreamForFinalization(
 			)
 		}()
 
+		var lastUsage *models.ChatCompletionUsage
 		for event := range stream {
 			setChunkResponseModel(event.Chunk, responseModel)
 			if status, ok := h.observeStreamEvent(observation, event); ok {
 				streamStatus = status
 			}
+			if chunk := event.Chunk; chunk != nil && usageHasTokenCounts(chunk.Usage) {
+				usage := *chunk.Usage
+				lastUsage = &usage
+				// Running usage (continuous_usage_stats) rides on content chunks and grows,
+				// so only the final usage chunk or a completed stream settles it.
+				if isUsageOnlyChunk(chunk) {
+					h.finalizeStreamUsage(observation, lastUsage)
+				}
+			}
 
 			wrapped <- event
+		}
+		if streamStatus != "completed" {
+			return
+		}
+		switch {
+		case lastUsage != nil:
+			h.finalizeStreamUsage(observation, lastUsage)
+		case firstTokenRecorded:
+			telemetry.Logger(observation.ctx).Warn().
+				Str("function_id", functionID).
+				Msg("Chat stream completed without usage; releasing output reservation")
 		}
 	}()
 
@@ -416,30 +441,42 @@ func (h *OpenAIChatHandlers) observeStreamEvent(obs streamObservation, event pro
 		obs.firstTokenRecorded,
 		obs.streamStart,
 	)
-	h.finalizeStreamUsageIfNeeded(
-		obs.ctx,
-		obs.finalizeCtx,
-		obs.endpoint,
-		obs.functionID,
-		obs.request,
-		event.Chunk,
-		obs.state,
-	)
 	return streamStatus, hasStatus
 }
 
+// hasClientUsageOptIn reports whether the client asked for usage chunks; the
+// gateway requests them upstream for every stream.
+func hasClientUsageOptIn(request *provider.NormalizedRequest) bool {
+	return request != nil && request.ChatRequest != nil && request.ChatRequest.StreamOptions != nil &&
+		ptr.Deref(request.ChatRequest.StreamOptions.IncludeUsage)
+}
+
+// isUsageOnlyChunk reports the final usage chunk of an OpenAI stream.
+func isUsageOnlyChunk(chunk *models.ChatCompletionChunk) bool {
+	return chunk.Usage != nil && len(chunk.Choices) == 0
+}
+
 // clientChatChunkPayload relays the upstream chunk bytes so fields the gateway
-// does not model reach the client. Only model is rewritten, matching
-// setChunkResponseModel.
-func clientChatChunkPayload(event provider.StreamEvent, responseModel string) ([]byte, error) {
+// does not model reach the client. Model is rewritten, matching
+// setChunkResponseModel. With shouldHideUsage, usage is removed, and a nil
+// payload means a usage-only chunk that is not relayed: a client that did not
+// opt in never received it, whatever other members the backend puts on it.
+func clientChatChunkPayload(event provider.StreamEvent, responseModel string, shouldHideUsage bool) ([]byte, error) {
+	if shouldHideUsage && isUsageOnlyChunk(event.Chunk) {
+		return nil, nil
+	}
 	if len(event.Raw) == 0 {
-		payload, err := json.Marshal(event.Chunk)
+		chunk := *event.Chunk
+		if shouldHideUsage {
+			chunk.Usage = nil
+		}
+		payload, err := json.Marshal(chunk)
 		if err != nil {
 			return nil, fmt.Errorf("marshal chat chunk: %w", err)
 		}
 		return payload, nil
 	}
-	if responseModel == "" {
+	if responseModel == "" && !shouldHideUsage {
 		return event.Raw, nil
 	}
 
@@ -447,11 +484,16 @@ func clientChatChunkPayload(event provider.StreamEvent, responseModel string) ([
 	if err := json.Unmarshal(event.Raw, &chunk); err != nil {
 		return nil, fmt.Errorf("decode chat chunk: %w", err)
 	}
-	model, err := json.Marshal(responseModel)
-	if err != nil {
-		return nil, fmt.Errorf("marshal chat chunk model: %w", err)
+	if shouldHideUsage {
+		delete(chunk, "usage")
 	}
-	chunk["model"] = model
+	if responseModel != "" {
+		model, err := json.Marshal(responseModel)
+		if err != nil {
+			return nil, fmt.Errorf("marshal chat chunk model: %w", err)
+		}
+		chunk["model"] = model
+	}
 
 	payload, err := json.Marshal(chunk)
 	if err != nil {
@@ -500,20 +542,12 @@ func recordFirstTokenIfNeeded(
 	)
 }
 
-func (h *OpenAIChatHandlers) finalizeStreamUsageIfNeeded(
-	ctx context.Context,
-	finalizeCtx context.Context,
-	endpoint string,
-	functionID string,
-	request *provider.NormalizedRequest,
-	chunk *models.ChatCompletionChunk,
-	state *streamFinalizationState,
-) {
-	if chunk == nil || !usageHasTokenCounts(chunk.Usage) || !state.MarkFinalized() {
+func (h *OpenAIChatHandlers) finalizeStreamUsage(obs streamObservation, usage *models.ChatCompletionUsage) {
+	if !obs.state.MarkFinalized() {
 		return
 	}
-	h.handlers.observability.recordLLMUsage(ctx, endpoint, functionID, chunk.Usage, true)
-	h.handlers.finalizeTokenConsumption(finalizeCtx, request, chunk.Usage)
+	h.handlers.observability.recordLLMUsage(obs.ctx, obs.endpoint, obs.functionID, usage, true)
+	h.handlers.finalizeTokenConsumption(obs.finalizeCtx, obs.request, usage)
 }
 
 func chunkHasContent(chunk *models.ChatCompletionChunk) bool {

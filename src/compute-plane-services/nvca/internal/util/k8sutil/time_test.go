@@ -92,6 +92,9 @@ func TestTimeConfigComplete(t *testing.T) {
 	if tCfg.NamespaceStuckTimeout != defaultNamespaceStuckTimeout {
 		t.Errorf("Expected NamespaceStuckTimeout to be %v, got %v", defaultNamespaceStuckTimeout, tCfg.NamespaceStuckTimeout)
 	}
+	if tCfg.SMBServerNotReadyTolerance != defaultSMBServerNotReadyTolerance {
+		t.Errorf("Expected SMBServerNotReadyTolerance to be %v, got %v", defaultSMBServerNotReadyTolerance, tCfg.SMBServerNotReadyTolerance)
+	}
 	if tCfg.FailingObjectsBackoffTimeout != defaultFailingObjectsBackoffTimeout {
 		t.Errorf("Expected FailingObjectsBackoffTimeout to be %v, got %v", defaultFailingObjectsBackoffTimeout, tCfg.FailingObjectsBackoffTimeout)
 	}

@@ -259,6 +259,10 @@ func TestOTLPDeliversEveryKindOverEachProtocol(t *testing.T) {
 			if success == nil || success.GetAsDouble() != 2 || attributes(success)[telemetry.BackendLabel] != "fake" {
 				t.Fatalf("uploads{status=success} = %v, want 2 with backend=fake", success)
 			}
+			inFlight := r.metric(MetricPrefix + "uploads_in_flight")
+			if inFlight == nil || len(inFlight.GetGauge().GetDataPoints()) != 1 || inFlight.GetGauge().GetDataPoints()[0].GetAsDouble() != 0 {
+				t.Fatalf("uploads in flight = %v, want a preinitialized zero gauge", inFlight)
+			}
 			openAge := r.metric(MetricPrefix + "open_file_age")
 			if openAge == nil || openAge.GetUnit() != "s" || len(openAge.GetGauge().GetDataPoints()) != 1 {
 				t.Fatalf("open_file_age = %v, want one pre-initialized gauge in seconds", openAge)

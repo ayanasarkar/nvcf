@@ -76,6 +76,13 @@ percentiles there.
 | `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
+| `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs` or `unknown` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
+| `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
+| `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |
+| `nvsnap_harm_events_total` | `kind` | Workloads nvsnap hurt: `gpushare_failed` (a pod never started under the GPU library), `source_replaced` (a failed capture's instance was replaced, cold), `hold_expired` (a pod held for a capture until the hold limit) |
+| `nvsnap_not_capturable_total` | `reason` | Configurations refused a capture: `rdma_outside_shim`, `mptcp`, `other` |
+| `nvsnap_capture_hold_seconds` | `outcome` | How long a pod was kept out of service while it could have served, by how its hold ended: `captured` (when its delete is accepted), `released`, `expired`. The hold starts at admission (the readiness gate), so the time is counted from its containers' latest transition to Ready, not from when a capture started: a pod Ready for two hours before a two-minute capture records about two hours and two minutes, all of it out of service. A captured hold runs from the Ready transition the capture read when it held the member to its delete; readiness changes after that (containers NotReady during the dump) do not shorten it, so it is not only time the containers could have served. A captured member records 0 when its containers were not Ready when the capture held it, even if they became Ready before its delete was accepted; a pod released without a capture records 0 when its containers were not Ready when its hold ended. So the counts include pods that never served, and the quantiles sit lower. Buckets add 3960 (the 66-minute limit), 4200 and 7200. Pods replaced because their capture failed are not counted (`source_replaced` harm) |
+| `nvsnap_group_records` | `state` | Records by state, every state exported (0 where none): `capturing`, `verifying`, `complete`, `failed`, `restore-failed`, `gpushare-failed`, `alias`, `abandoned`, `unknown`. Inventory leader only, after its first successful scan |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
 
@@ -104,6 +111,16 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
 `gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
+
+**Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and
+`nvsnap_capture_hold_seconds` take a fixed set of label values, and the agent exports every one at zero from its start
+(`internal/metrics/health.go`), so `absent()` means no agent exports them; an event before an agent's first scrape is
+held until a scrape has read the zero, or for at most 2 min, as below: with no scrape in those 2 min, the first scrape
+may miss it in `increase()`. A value outside the set is not exported (a refusal's text
+outside it counts as `other`). Per agent: 3 harm, 3 refusal and 3 × 26 hold series (23 finite buckets, `+Inf`,
+`_sum`, `_count`), 84 in all. `nvsnap_group_records` is not seeded: 9 series, on the leader only, after its first
+successful scan. Their
+alerts are in `files/prometheus-rules-health.yaml`, rendered as the PrometheusRule `nvsnap-health`.
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet
 node is most of them. So the agent creates each series at zero and holds its first observations until every regular scraper has scraped
@@ -167,7 +184,7 @@ agent:
 
 - **A collector that does not read ServiceMonitors** (an OpenTelemetry collector): add a scrape job for the endpoints
   of the `nvsnap-agent` Service, port `http-api`, path `/metrics`, every 40 s or less. Load `prometheus-rules.yaml`
-  into the rule evaluator of the store it writes to.
+  and `prometheus-rules-health.yaml` into the rule evaluator of the store it writes to.
 - **An installer that may not read namespaces:** set `namespace: ""` to use the release's namespace without a lookup.
 - **The dashboard** is generated by `scripts/grafana-dashboard-history.py` (edit the script, not the JSON). Its
   queries filter on a `cluster` label.

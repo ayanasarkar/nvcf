@@ -224,6 +224,17 @@ func (s *Store) Segment(id string) (journal.Segment, bool) {
 	return copySegment(seg), true
 }
 
+// SegmentResendsTo reads a destination resend count without copying the segment.
+func (s *Store) SegmentResendsTo(id, destination string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seg, ok := s.segments[id]
+	if !ok {
+		return 0, false
+	}
+	return seg.ResendsTo(destination), true
+}
+
 // Segments returns copies of every segment entry, ordered by prefix and
 // index.
 func (s *Store) Segments() []journal.Segment {

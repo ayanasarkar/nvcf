@@ -140,7 +140,7 @@ describe("ClusterDetails", () => {
 
 		expect(await screen.findByText("No contact")).toBeInTheDocument();
 		expect(screen.getByText("GPU Utilization")).toBeInTheDocument();
-		expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+		expect(screen.queryByRole("meter")).not.toBeInTheDocument();
 	});
 
 	it("keeps showing GPU utilization for a cluster in maintenance", async () => {
@@ -155,9 +155,7 @@ describe("ClusterDetails", () => {
 		renderWithRouter({ initialLocation: `/clusters/${CLUSTER_ID}` });
 
 		expect(await screen.findByText("In maintenance")).toBeInTheDocument();
-		expect(
-			screen.getByRole("progressbar", { name: "A100" }),
-		).toBeInTheDocument();
+		expect(screen.getByRole("meter", { name: "A100" })).toBeInTheDocument();
 	});
 
 	it("shows the awaiting handshake banner and hides instance configuration for a pending cluster", async () => {

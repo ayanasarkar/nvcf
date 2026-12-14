@@ -313,9 +313,11 @@ advertised by the backend:
 nvcf-cli --config "${NVCF_CLI_CONFIG}" cluster list
 ```
 
-This query requires a token with the `list_cluster_groups` scope. If it returns
-`403 Forbidden`, check the token's permissions before retrying. Choose a
-`--gpu` and `--instance-type` from the backend's advertised configuration.
+This query calls ICMS with the admin token from `init`, or with an ICMS API key
+from `nvcf-cli api-key generate --for icms`. Either credential needs the
+`cluster_listing` scope. If it returns `403 Forbidden`, check the credential's
+permissions before retrying. Choose a `--gpu` and `--instance-type` from the
+backend's advertised configuration.
 
 ## Clean up
 

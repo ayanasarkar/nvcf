@@ -15,9 +15,89 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/retry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
 )
+
+// The second submit returns its refusal only after the quiet-phase context
+// is canceled at the old cutoff, simulating a response racing cancellation.
+type cutoffRejection struct{ *backendtest.Fake }
+
+func (c cutoffRejection) Submit(ctx context.Context, req backend.SubmitRequest) (string, error) {
+	if c.SubmitCalls() == 1 {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		return c.Fake.Submit(context.WithoutCancel(ctx), req)
+	}
+	return c.Fake.Submit(ctx, req)
+}
+
+func TestDrainContinuesDeliveryUntilDoneOrDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, quiet             string
+		step                    backendtest.SubmitStep
+		wantCalls               int
+		wantClean, wantDeadline bool
+	}{
+		{"late rejection", "1500ms", backendtest.SubmitStep{Outcome: backendtest.Refuse}, 3, true, false},
+		{"zero quiet rejection", "0s", backendtest.SubmitStep{Outcome: backendtest.Refuse}, 3, true, false},
+		{"backend hold", "0s", backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeBackend, Reason: backend.ReasonRateLimit, RetryAfter: 300 * time.Millisecond}}, 3, true, false},
+		{"retry just before deadline", "0s", backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeBackend, Reason: backend.ReasonRateLimit, RetryAfter: 1500 * time.Millisecond}}, 3, true, false},
+		{"receipt with error", "0s", backendtest.SubmitStep{Outcome: backendtest.AcceptWithError, Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}, {Status: backend.StatusSucceeded}}}, 2, true, false},
+		{"unconfirmed job", "0s", backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}, {Status: backend.StatusSucceeded}}}, 2, true, false},
+		{"pending to deadline", "0s", backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}}, 2, false, true},
+		{"stalled to deadline", "0s", backendtest.SubmitStep{Delay: time.Hour}, 2, false, true},
+		{"retained ambiguous", "0s", backendtest.SubmitStep{Outcome: backendtest.LostResponse}, 2, false, false},
+		{"retry after deadline", "0s", backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeBackend, Reason: backend.ReasonRateLimit, RetryAfter: time.Minute}}, 2, false, false},
+		{"stranded job", "0s", backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusNotFound}}}, 2, false, false},
+		{"idle after delivery", "0s", backendtest.SubmitStep{}, 2, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("initial", 1)})
+			fake := backendtest.NewFake()
+			listener, _ := listen(t)
+			faults := fastFaults()
+			faults.AmbiguousWithoutID = retry.AmbiguousRetain
+			var client backend.Client = fake
+			if tc.name == "late rejection" {
+				client = cutoffRejection{fake}
+				faults.Transient = retry.Backoff{Base: 100 * time.Millisecond, Max: 100 * time.Millisecond}
+			}
+			uploader := newUploader(t, spool, client, service.Options{Listener: listener, Faults: faults}, map[string]string{
+				config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s", config.EnvDrainTimeout: "2s", config.EnvDrainQuiet: tc.quiet,
+			}, func(cfg *config.Config) { cfg.StatusInterval = 100 * time.Millisecond })
+			cancel, done := startRun(t, uploader)
+			waitFor(t, "initial confirmation", func() bool { return len(fake.Jobs()) == 1 && fake.Jobs()[0].StatusCalls > 0 })
+			fake.Script(tc.step)
+			tail := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("successor", 2)).Bytes())
+			began := time.Now()
+			cancel()
+			waitRun(t, done, 3*time.Second)
+			elapsed := time.Since(began)
+			if got := fake.SubmitCalls(); got != tc.wantCalls {
+				t.Errorf("submit calls = %d, want %d", got, tc.wantCalls)
+			}
+			if got := gone(tail); got != tc.wantClean {
+				t.Errorf("tail cleaned = %v, want %v", got, tc.wantClean)
+			}
+			if elapsed > 2500*time.Millisecond || (tc.wantDeadline && elapsed < 1900*time.Millisecond) {
+				t.Errorf("drain took %v, deadline expected = %v, budget = 2s", elapsed, tc.wantDeadline)
+			}
+			if (tc.name == "idle after delivery" || tc.name == "retained ambiguous" || tc.name == "retry after deadline" || tc.name == "stranded job") && elapsed > time.Second {
+				t.Errorf("idle drain took %v, want prompt exit", elapsed)
+			}
+			if cutShort := strings.Contains(logs.String(), `"drain_cut_short":true`); cutShort != tc.wantDeadline {
+				t.Errorf("drain_cut_short = %v, want %v", cutShort, tc.wantDeadline)
+			}
+			if fake.Duplicates() != 0 {
+				t.Fatal("drain duplicated an upload")
+			}
+		})
+	}
+}
 
 // startDraining runs an uploader with one closed segment until its first
 // submit, then cancels its context as SIGTERM would. It returns the spool,
@@ -155,7 +235,7 @@ func TestDrainEndsWithinTheDrainTimeoutWhileTheFrontendKeepsWriting(t *testing.T
 	waitRun(t, done, 10*time.Second)
 
 	// The wait for quiet stops a quiet window before the drain timeout, so
-	// the final pass keeps that time.
+	// pending delivery keeps that time.
 	elapsed := time.Since(stopped)
 	if elapsed < 1800*time.Millisecond || elapsed > 4*time.Second {
 		t.Fatalf("drain took %v, want it to keep going for about 2 s and end within the 3 s drain timeout", elapsed)
@@ -169,7 +249,7 @@ func TestDrainEndsWithinTheDrainTimeoutWhileTheFrontendKeepsWriting(t *testing.T
 }
 
 // Polling and cleanup keep their interval during the wait, so an export
-// that finishes frees its spool space at once, not at the final pass.
+// that finishes frees its spool space at the status interval during the quiet wait.
 func TestDrainConfirmsAndCleansUpWhileItWaitsForQuiet(t *testing.T) {
 	spool, _, active, stopped, done := startDrainingEvery(t, "15s", "6s", "1s")
 
@@ -179,7 +259,7 @@ func TestDrainConfirmsAndCleansUpWhileItWaitsForQuiet(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	// Checked after the segment is gone too, so a slow test goroutine that
-	// first looks after the final pass cannot pass.
+	// first looks after the quiet wait cannot pass.
 	if elapsed := time.Since(stopped); !gone(active) || elapsed > 5*time.Second {
 		t.Fatalf("segment deleted %v, %v after SIGTERM; want it confirmed and deleted at the status interval, within 5 s", gone(active), elapsed)
 	}
@@ -261,14 +341,15 @@ func TestDrainDoesNotEndOnQuietWhileTheSpoolCannotBeScanned(t *testing.T) {
 }
 
 // A submit that stalls near the end of the wait for quiet is cut off at the
-// wait's deadline, so the final pass keeps its time and sends a segment
+// wait's deadline, so pending delivery keeps its time and sends a segment
 // that closed while the submit stalled.
-func TestDrainKeepsTheFinalPassTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing.T) {
+func TestDrainKeepsDeliveryTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing.T) {
 	logs := captureLogs(t)
 	spool, fake, _, _, done := startDrainingWith(t, map[string]string{
-		config.EnvDrainTimeout: "9s",
-		config.EnvDrainQuiet:   "3s",
-		config.EnvDrainMinWait: "5500ms",
+		config.EnvDrainTimeout:   "9s",
+		config.EnvDrainQuiet:     "3s",
+		config.EnvDrainMinWait:   "5500ms",
+		config.EnvStatusInterval: "1s",
 	})
 	// The next create stalls until its context ends.
 	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
@@ -286,7 +367,7 @@ func TestDrainKeepsTheFinalPassTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing
 	waitRun(t, done, 15*time.Second)
 
 	if !gone(stalled) {
-		t.Fatal("the segment that closed while a create stalled was left on the spool: the final pass had no time left")
+		t.Fatal("the segment that closed while a create stalled was left on the spool: delivery had no time left")
 	}
 	// The uploader stopped the create, so it is not a destination timeout,
 	// which would count toward holding the destination.
@@ -296,7 +377,7 @@ func TestDrainKeepsTheFinalPassTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing
 }
 
 // A poll still running when the wait for quiet ends is stopped then, so
-// the final pass polls again with its own time and confirms the job.
+// the drain polls again within its remaining time and confirms the job.
 func TestDrainStopsAPollStillRunningWhenTheWaitEnds(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
@@ -316,7 +397,7 @@ func TestDrainStopsAPollStillRunningWhenTheWaitEnds(t *testing.T) {
 	waitRun(t, done, 10*time.Second)
 
 	if !gone(closed[0]) {
-		t.Fatal("the segment was left on the spool: the hung poll held the final pass until the drain timeout")
+		t.Fatal("the segment was left on the spool: the hung poll held delivery until the drain timeout")
 	}
 }
 
@@ -339,9 +420,9 @@ func TestDrainSendsAgainASegmentWhoseCreateFailedTransiently(t *testing.T) {
 }
 
 // A create that a scan started before SIGTERM and that stalls is cut off
-// at the end of the wait for quiet too, so the final pass keeps its time
+// at the end of the wait for quiet too, so delivery keeps its time
 // and sends a segment that closed while the create stalled.
-func TestDrainKeepsTheFinalPassTimeWhenACreateFromBeforeSIGTERMStalls(t *testing.T) {
+func TestDrainKeepsDeliveryTimeWhenACreateFromBeforeSIGTERMStalls(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
 	// The first create stalls until its context ends.
@@ -363,6 +444,27 @@ func TestDrainKeepsTheFinalPassTimeWhenACreateFromBeforeSIGTERMStalls(t *testing
 	waitRun(t, done, 10*time.Second)
 
 	if !gone(closedDuringStall) {
-		t.Fatal("the segment that closed while a create from before SIGTERM stalled was left on the spool: the final pass had no time left")
+		t.Fatal("the segment that closed while a create from before SIGTERM stalled was left on the spool: delivery had no time left")
+	}
+}
+
+func TestDrainLogsAPersistentScanFailureOnce(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can list unreadable directories")
+	}
+	logs := captureLogs(t)
+	_, _, _, _, done := startDrainingAfter(t, map[string]string{
+		config.EnvDrainTimeout: "1100ms", config.EnvDrainQuiet: "0s",
+	}, func(spool *uploadertest.Spool) {
+		if err := os.Chmod(spool.Dir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(spool.Dir, 0o700) })
+	})
+	waitRun(t, done, 5*time.Second)
+	for _, message := range []string{"take segments closed during the drain", "check pending drain work"} {
+		if got := strings.Count(logs.String(), message); got > 1 || (message == "take segments closed during the drain" && got != 1) {
+			t.Errorf("%q logged %d times, want once for an unchanged failure", message, got)
+		}
 	}
 }

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Package jlexer contains a JSON lexer implementation.
 //
 // It is expected that it is mostly used with generated parser code, so the interface is tuned

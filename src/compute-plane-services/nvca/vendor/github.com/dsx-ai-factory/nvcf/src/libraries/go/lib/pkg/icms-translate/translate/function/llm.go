@@ -58,7 +58,9 @@ const (
 	// for up to that timeout and then shuts down within
 	// llmWorkerShutdownAllowance, so it is done before the pause ends. The
 	// pod's grace period then leaves the inference server
-	// llmInferenceExitAllowance to exit.
+	// llmInferenceExitAllowance to exit. A Helm function runs Pylon in the
+	// utils pod, which NVCA stops before it removes the chart, so Pylon gets
+	// the same drain timeout and the utils pod the same minimum grace period.
 	llmWorkerDrainTimeoutEnv     = "PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS"
 	defaultLLMInferenceStopPause = 60 * time.Second
 	llmWorkerShutdownAllowance   = 5 * time.Second
@@ -85,8 +87,8 @@ var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:(\d+)H)?(?:(\d+)M)?(?:
 // 2^64 seconds or more.
 const pylonMaxHealthTimeoutSeconds = 18446744073709551616.0
 
-// llmShutdown is the shutdown timing of an LLM container function pod, all
-// derived from the inference stop pause.
+// llmShutdown is the shutdown timing of an LLM function, all derived from the
+// inference stop pause.
 type llmShutdown struct {
 	pause time.Duration
 	drain time.Duration
@@ -103,9 +105,9 @@ func newLLMShutdown(configuredPause time.Duration) llmShutdown {
 	}
 }
 
-// minGraceSeconds is the shortest pod grace period that lets the inference
-// server finish the pause and then exit. It adds whole seconds, which cannot
-// overflow for any pause a time.Duration can hold.
+// minGraceSeconds is the shortest grace period for a pod that has to outlast
+// the pause: it leaves llmInferenceExitAllowance after the pause. It adds
+// whole seconds, which cannot overflow for any pause a time.Duration can hold.
 func (s llmShutdown) minGraceSeconds() int64 {
 	return int64(s.pause/time.Second) + int64(llmInferenceExitAllowance/time.Second)
 }
@@ -124,8 +126,10 @@ func (s llmShutdown) inferenceLifecycle() *corev1.Lifecycle {
 
 // holdTelemetrySidecars delays the stop signal of the BYOO collector and
 // fluent-bit by the same pause, so they keep shipping the inference server's
-// logs and telemetry while it serves. Their images have no sleep binary, so
-// this uses the kubelet's sleep action (stable since Kubernetes 1.34).
+// logs and telemetry while it serves the requests Pylon drains. A Helm
+// function's chart sends its telemetry to the utils pod's sidecars, so they
+// are held there too. Their images have no sleep binary, so this uses the
+// kubelet's sleep action (stable since Kubernetes 1.34).
 func (s llmShutdown) holdTelemetrySidecars(pod *corev1.Pod) {
 	for i := range pod.Spec.Containers {
 		switch pod.Spec.Containers[i].Name {
@@ -305,14 +309,13 @@ func newLLMRouterClientContainer(
 		llmEnvSet[llmRequestRouterAddressEnv] = llmRequestRouterAddress
 	}
 	normalizeLLMRequestRouterAddressEnvAliases(llmEnvSet)
-	// The drain must end before the inference preStop pause does, so the
-	// platform value replaces any value from the function's environment. Helm
-	// functions run Pylon in a separate pod with no pause, so they keep
-	// Pylon's default drain behavior.
-	if !isHelm {
-		drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
-		llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
-	}
+	// The drain must end while the inference server still serves: before the
+	// inference preStop pause ends for a container function, and before the
+	// utils pod's grace period ends for a Helm function, whose chart NVCA
+	// removes after the utils pod. So the platform value replaces any value
+	// from the function's environment.
+	drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
+	llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
 	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	envs := common.MapToEnv(llmEnvSet)

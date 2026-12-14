@@ -28,13 +28,16 @@ use stargate_protocol::tunnel_contract::{
     HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, WEBTRANSPORT_TUNNEL_PATH,
 };
 
-use super::core::{TunnelForwardingConfig, TunnelServerApp, serve_bidi_streams};
+use super::core::{
+    TunnelForwardingConfig, TunnelServerApp, linger_until_peer_closes, serve_bidi_streams,
+};
 use super::endpoint::{
     TunnelError, build_trusted_client_config, derive_sni, ensure_rustls_provider, target_authority,
 };
 use super::http3::handle_h3_established_connection;
 use super::raw_quic::handle_stream;
 use super::webtransport::handle_webtransport_stream;
+use crate::registration::REVERSE_TUNNEL_CLOSE_LINGER;
 
 #[derive(Clone, Debug)]
 pub struct ReverseQuicTunnelConfig {
@@ -109,11 +112,13 @@ impl ReverseQuicTunnelHandle {
 
     /// Shuts down like [`Self::shutdown`], then keeps a raw QUIC connection
     /// open for up to `linger` so a relay can pass on the last response bytes.
+    /// HTTP/3 and WebTransport tunnels keep theirs open for
+    /// `REVERSE_TUNNEL_CLOSE_LINGER` on their own once their streams finish.
     pub async fn drain(self, linger: Duration) {
         self.shutdown.cancel();
         self.task_tracker.wait().await;
         if let Some(connection) = &self.linger_connection {
-            let _ = tokio::time::timeout(linger, connection.closed()).await;
+            linger_until_peer_closes(connection, linger).await;
         }
     }
 
@@ -324,26 +329,33 @@ pub async fn start_reverse_quic_tunnel(
     Ok(match tunnel_protocol {
         TunnelTransportProtocol::RawQuic => {
             let linger_connection = connection.clone();
-            let mut handle = ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| {
-                serve_bidi_streams(
-                    endpoint,
-                    app,
-                    connection,
-                    shutdown,
-                    stream_tracker,
-                    handle_stream,
-                    |error| tracing::warn!(%error, "reverse tunnel stream failed"),
-                )
-            });
+            let mut handle =
+                ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
+                    let _endpoint = endpoint;
+                    serve_bidi_streams(
+                        app,
+                        connection,
+                        shutdown,
+                        stream_tracker,
+                        handle_stream,
+                        |error| tracing::warn!(%error, "reverse tunnel stream failed"),
+                    )
+                    .await;
+                });
             handle.linger_connection = Some(linger_connection);
             handle
         }
         TunnelTransportProtocol::Http3 => {
             ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
                 let _endpoint = endpoint;
-                if let Err(error) =
-                    handle_h3_established_connection(connection, shutdown, stream_tracker, app)
-                        .await
+                if let Err(error) = handle_h3_established_connection(
+                    connection,
+                    shutdown,
+                    stream_tracker,
+                    REVERSE_TUNNEL_CLOSE_LINGER,
+                    app,
+                )
+                .await
                 {
                     tracing::warn!(error = %error, "reverse h3 tunnel connection failed");
                 }
@@ -418,16 +430,21 @@ async fn start_reverse_webtransport_tunnel(
     let app = TunnelServerApp::from_reverse_config(config);
 
     Ok(ReverseQuicTunnelHandle::spawn(
-        move |shutdown, stream_tracker| {
+        move |shutdown, stream_tracker| async move {
+            // The connection closes once Pylon drops its last handle to it, so
+            // it and the session stay open until the streams finish and then for
+            // the close linger, and the router gets the last response bytes.
+            let _session = (endpoint, h3_connection, connect_stream);
             serve_bidi_streams(
-                (endpoint, h3_connection, connect_stream),
                 app,
-                connection,
+                connection.clone(),
                 shutdown,
                 stream_tracker,
                 move |send, recv, app| handle_webtransport_stream(send, recv, session_id, app),
                 |error| tracing::warn!(%error, "reverse WebTransport stream failed"),
             )
+            .await;
+            linger_until_peer_closes(&connection, REVERSE_TUNNEL_CLOSE_LINGER).await;
         },
     ))
 }

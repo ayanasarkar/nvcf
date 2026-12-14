@@ -2521,16 +2521,6 @@ func TestCollectionAndQueueReadResponses(t *testing.T) {
 			},
 		},
 		{
-			name: "cluster groups", endpoint: "/v2/nvcf/clusterGroups", payload: `{"clusterGroups":[{"id":"cg-1","name":"group"}]}`,
-			invoke: func(c *Client) (interface{}, error) { return c.ListClusterGroups(context.Background()) },
-			check: func(t *testing.T, v interface{}) {
-				got := v.(*ClusterGroupsResponse).ClusterGroups
-				if len(got) != 1 || got[0].ID != "cg-1" || got[0].Name != "group" {
-					t.Fatalf("ClusterGroups = %+v", got)
-				}
-			},
-		},
-		{
 			name: "queue position", endpoint: "/v2/nvcf/queues/req%2Fone/position", payload: `{"position":3}`,
 			invoke: func(c *Client) (interface{}, error) { return c.GetQueuePosition(context.Background(), "req/one") },
 			check: func(t *testing.T, v interface{}) {

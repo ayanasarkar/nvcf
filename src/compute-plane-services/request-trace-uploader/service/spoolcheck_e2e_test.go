@@ -100,6 +100,43 @@ func waitStarted(t *testing.T, slow slowPrepare) {
 	}
 }
 
+func TestDiskGuardKeepsRunningDuringDrainDelivery(t *testing.T) {
+	for _, quiet := range []string{"0s", "100ms"} {
+		t.Run(quiet, func(t *testing.T) {
+			spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("pending", 1)})
+			fake := backendtest.NewFake()
+			fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+			listener, _ := listen(t)
+			u := newUploader(t, spool, fake, service.Options{Listener: listener, Volume: roomyVolume(spool.Dir)}, map[string]string{
+				config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvSpoolCheckInterval: "1s",
+				config.EnvDrainTimeout: "800ms", config.EnvDrainQuiet: quiet,
+			}, func(cfg *config.Config) { cfg.Spool.CheckInterval = 50 * time.Millisecond })
+			cancel, done := startRun(t, u)
+			waitFor(t, "initial poll", func() bool { return len(fake.Jobs()) == 1 && fake.Jobs()[0].StatusCalls > 0 })
+			cancel()
+			time.Sleep(250 * time.Millisecond)
+			entry := filepath.Join(spool.Dir, "request-trace-uploader-quarantine", "old-during-drain")
+			if err := os.MkdirAll(entry, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(entry, "segment.jsonl.gz"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-8 * 24 * time.Hour)
+			if err := os.Chtimes(entry, old, old); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "disk guard removal during delivery", func() bool { return gone(entry) })
+			select {
+			case <-done:
+				t.Fatal("drain finished before the disk guard removed the entry")
+			default:
+			}
+			waitRun(t, done, 3*time.Second)
+		})
+	}
+}
+
 func TestASlowPrepareDoesNotDelayTheSpoolCheck(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	active := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
@@ -161,9 +198,10 @@ func TestEvictionWaitsForTheNextSegmentBoundary(t *testing.T) {
 	// A batch holds 16 segments, so no batch fills during the pass and the
 	// oldest segment is still in no batch when the boundary evicts.
 	slow.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	metrics, err := telemetry.NewMemory("fake")
 	if err != nil {

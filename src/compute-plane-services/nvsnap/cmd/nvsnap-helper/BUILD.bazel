@@ -24,6 +24,7 @@ go_test(
         "main_test.go",
         "modelcache_test.go",
         "pidfloor_test.go",
+        "v1_netrc_repro_test.go",
     ],
     embed = [":nvsnap-helper_lib"],
     deps = ["//src/compute-plane-services/nvsnap/internal/modelcache"],

@@ -101,6 +101,7 @@ go_test(
         "server_test.go",
         "tools_mount_test.go",
         "unused_volumes_test.go",
+        "v1_credentials_hostile_test.go",
     ],
     embed = [":webhook"],
     deps = [

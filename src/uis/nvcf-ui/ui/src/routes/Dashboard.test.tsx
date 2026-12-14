@@ -15,17 +15,17 @@
  * limitations under the License.
  */
 
-import { screen, within } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { getGetClustersMockHandler } from "~/generated/api/clusters/clusters.msw";
-import { getGetControlPlaneStatusMockHandler } from "~/generated/api/control-plane/control-plane.msw";
 import { getGetAllFunctionDeploymentsMockHandler } from "~/generated/api/function-deployment/function-deployment.msw";
 import { getGetAllFunctionsMockHandler } from "~/generated/api/function-management/function-management.msw";
 import { FunctionDtoStatus } from "~/generated/model/functionDtoStatus";
 import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 import { server } from "~/mocks/server";
+import { mockReactFlow } from "~/testing/mockReactFlow";
 import { renderWithRouter } from "~/testing/render";
 
 const baseFn = {
@@ -42,6 +42,8 @@ function render() {
 }
 
 describe("Dashboard", () => {
+	beforeEach(mockReactFlow);
+
 	it("isolates a failed request to its panels and recovers on retry", async () => {
 		const user = userEvent.setup();
 		server.use(
@@ -52,197 +54,141 @@ describe("Dashboard", () => {
 		);
 		render();
 
-		// Panels reading clusters show their own error state...
 		expect(await screen.findByText("Failed to load data.")).toBeInTheDocument();
-		const readyCardsSection = await screen.findByRole("region", {
-			name: "Ready Compute Clusters",
-		});
 		expect(
-			await within(readyCardsSection).findByText("Failed to load clusters."),
+			await screen.findByText("Failed to load clusters."),
 		).toBeInTheDocument();
-		// ...while the rest of the page still renders.
 		expect(
-			await screen.findByRole("link", { name: "Total" }),
+			await screen.findByRole("link", { name: "Active deployments" }),
 		).toBeInTheDocument();
 
 		server.use(
 			getGetClustersMockHandler([
 				{
-					clusterId: "c1",
-					clusterName: "cluster-1",
+					clusterId: "gamma-ridge",
+					clusterName: "gamma-ridge",
 					status: GetClusterResponseStatus.READY,
 				},
 			]),
 		);
-		await user.click(
-			within(readyCardsSection).getByRole("button", { name: "Retry" }),
-		);
+		for (const retry of screen.getAllByRole("button", { name: "Retry" })) {
+			await user.click(retry);
+		}
+
 		expect(
-			await within(readyCardsSection).findByText("cluster-1"),
+			await screen.findByRole("link", { name: /gamma-ridge/ }),
+		).toBeInTheDocument();
+		expect(
+			screen.getByRole("link", { name: "Clusters need attention" }),
 		).toBeInTheDocument();
 	});
 
-	describe("Stats Panels", () => {
-		describe("ClusterStatsPanel", () => {
-			it("shows correct counts by cluster status", async () => {
-				server.use(
-					getGetClustersMockHandler([
-						{ clusterName: "c1", status: GetClusterResponseStatus.READY },
-						{ clusterName: "c2", status: GetClusterResponseStatus.READY },
-						{
-							clusterName: "c3",
-							status: GetClusterResponseStatus.UNHEALTHY,
-						},
-						{
-							clusterName: "c4",
-							status: GetClusterResponseStatus.ABANDONED,
-						},
-					]),
-				);
-				render();
-				const readyLink = await screen.findByRole("link", { name: "Ready" });
-				expect(readyLink.previousElementSibling).toHaveTextContent("2");
-				const errorLink = screen.getByRole("link", { name: "Error" });
-				expect(errorLink.previousElementSibling).toHaveTextContent("2");
-				expect(
-					decodeURIComponent(errorLink.getAttribute("href") ?? ""),
-				).toContain('{"id":"status","value":{"group":"issues"}}');
+	describe("Stat panels", () => {
+		it("counts clusters that need attention out of every cluster", async () => {
+			server.use(
+				getGetClustersMockHandler([
+					{
+						clusterName: "gamma-ridge",
+						status: GetClusterResponseStatus.READY,
+					},
+					{
+						clusterName: "kilo-reach",
+						status: GetClusterResponseStatus.CORDON,
+					},
+					{
+						clusterName: "tango-mesa",
+						status: GetClusterResponseStatus.UNHEALTHY,
+					},
+					{
+						clusterName: "sierra-lock",
+						status: GetClusterResponseStatus.ABANDONED,
+					},
+				]),
+			);
+			render();
+
+			const link = await screen.findByRole("link", {
+				name: "Clusters need attention",
 			});
+			expect(link.previousElementSibling).toHaveTextContent(/^2\s*of 4$/);
+			expect(decodeURIComponent(link.getAttribute("href") ?? "")).toContain(
+				'{"id":"status","value":{"group":"issues"}}',
+			);
 		});
 
-		describe("ControlPlaneStatsPanel", () => {
-			it("shows unhealthy count as a button when there are unhealthy components", async () => {
-				server.use(
-					getGetControlPlaneStatusMockHandler([
+		it("counts active deployments", async () => {
+			server.use(
+				getGetAllFunctionsMockHandler({
+					functions: [
 						{
-							componentName: "api",
-							namespace: "core",
-							status: "unhealthy",
-							timestamp: "2026-01-01T00:00:00Z",
+							...baseFn,
+							id: "f1",
+							name: "fn-1",
+							status: FunctionDtoStatus.ACTIVE,
 						},
 						{
-							componentName: "worker",
-							namespace: "core",
-							status: "unhealthy",
-							timestamp: "2026-01-01T00:00:00Z",
+							...baseFn,
+							id: "f2",
+							name: "fn-2",
+							status: FunctionDtoStatus.ACTIVE,
 						},
-					]),
-				);
-				render();
-				const unhealthyButton = await screen.findByRole("button", {
-					name: "Unhealthy",
-				});
-				expect(unhealthyButton.previousElementSibling).toHaveTextContent("2");
-			});
+						{
+							...baseFn,
+							id: "f3",
+							name: "fn-3",
+							status: FunctionDtoStatus.INACTIVE,
+						},
+					],
+				}),
+			);
+			render();
 
-			it("opens a modal listing unhealthy components when the button is clicked", async () => {
-				const user = userEvent.setup();
-				server.use(
-					getGetControlPlaneStatusMockHandler([
-						{
-							componentName: "sis-api",
-							namespace: "sis",
-							status: "unhealthy",
-							timestamp: "2026-01-01T00:00:00Z",
-						},
-						{
-							componentName: "ess-api",
-							namespace: "ess",
-							status: "unhealthy",
-							timestamp: "2026-01-01T00:00:00Z",
-						},
-					]),
-				);
-				render();
-				await user.click(
-					await screen.findByRole("button", { name: "Unhealthy" }),
-				);
-				expect(screen.getByText("sis-api")).toBeInTheDocument();
-				expect(screen.getByText("ess-api")).toBeInTheDocument();
+			const link = await screen.findByRole("link", {
+				name: "Active deployments",
 			});
+			expect(link.previousElementSibling).toHaveTextContent(/^2$/);
+			expect(decodeURIComponent(link.getAttribute("href") ?? "")).toContain(
+				`{"id":"status","value":["${FunctionDtoStatus.ACTIVE}"]}`,
+			);
+		});
+	});
 
-			it("shows unhealthy count as plain text when all components are healthy", async () => {
-				server.use(
-					getGetControlPlaneStatusMockHandler([
-						{
-							componentName: "api",
-							namespace: "core",
-							status: "healthy",
-							timestamp: "2026-01-01T00:00:00Z",
-						},
-					]),
-				);
-				render();
-				await screen.findByText("Healthy");
-				expect(
-					screen.queryByRole("button", { name: "Unhealthy" }),
-				).not.toBeInTheDocument();
-			});
+	describe("Compute Clusters", () => {
+		it("shows every cluster in the topology", async () => {
+			server.use(
+				getGetClustersMockHandler([
+					{
+						clusterId: "gamma-ridge",
+						clusterName: "gamma-ridge",
+						region: "us-east-1",
+					},
+					{
+						clusterId: "tango-mesa",
+						clusterName: "tango-mesa",
+						region: "us-west-1",
+					},
+				]),
+			);
+			render();
+
+			expect(
+				await screen.findByRole("link", { name: /gamma-ridge/ }),
+			).toBeInTheDocument();
+			expect(
+				screen.getByRole("link", { name: /tango-mesa/ }),
+			).toBeInTheDocument();
 		});
 
-		describe("FunctionStatsPanel", () => {
-			it("counts active functions", async () => {
-				server.use(
-					getGetAllFunctionsMockHandler({
-						functions: [
-							{
-								...baseFn,
-								id: "f1",
-								name: "fn-1",
-								status: FunctionDtoStatus.ACTIVE,
-							},
-							{
-								...baseFn,
-								id: "f2",
-								name: "fn-2",
-								status: FunctionDtoStatus.ACTIVE,
-							},
-							{
-								...baseFn,
-								id: "f3",
-								name: "fn-3",
-								status: FunctionDtoStatus.INACTIVE,
-							},
-						],
-					}),
-				);
-				render();
-				const link = await screen.findByRole("link", {
-					name: "Active",
-				});
-				expect(link.previousElementSibling).toHaveTextContent("2");
-			});
-			it("counts total functions", async () => {
-				server.use(
-					getGetAllFunctionsMockHandler({
-						functions: [
-							{
-								...baseFn,
-								id: "f1",
-								name: "fn-1",
-								status: FunctionDtoStatus.ACTIVE,
-							},
-							{
-								...baseFn,
-								id: "f2",
-								name: "fn-2",
-								status: FunctionDtoStatus.ACTIVE,
-							},
-							{
-								...baseFn,
-								id: "f3",
-								name: "fn-3",
-								status: FunctionDtoStatus.INACTIVE,
-							},
-						],
-					}),
-				);
-				render();
-				const link = await screen.findByRole("link", {
-					name: "Total",
-				});
-				expect(link.previousElementSibling).toHaveTextContent("3");
-			});
+		it("still shows control plane health when there are no clusters", async () => {
+			server.use(getGetClustersMockHandler([]));
+			render();
+
+			expect(
+				await screen.findByRole("button", { name: /components healthy/ }),
+			).toBeInTheDocument();
+			expect(
+				screen.getByRole("link", { name: "Clusters need attention" }),
+			).toBeInTheDocument();
 		});
 	});
 
@@ -461,101 +407,6 @@ describe("Dashboard", () => {
 			render();
 			expect(await screen.findByText("llm")).toBeInTheDocument();
 			expect(screen.getByText("inference")).toBeInTheDocument();
-		});
-	});
-	describe("Ready Clusters", () => {
-		it("displays ready cluster status, region, and GPU utilization", async () => {
-			server.use(
-				getGetClustersMockHandler([
-					{
-						clusterId: "c1",
-						clusterName: "cluster-1",
-						status: GetClusterResponseStatus.READY,
-						region: "us-west-1",
-						gpuUsage: {
-							A100: { capacity: 10, available: 4 },
-							V100: { capacity: 5, available: 1 },
-						},
-					},
-				]),
-			);
-			render();
-			const readyCardsSection = await screen.findByRole("region", {
-				name: "Ready Compute Clusters",
-			});
-			await within(readyCardsSection).findByText("cluster-1");
-			expect(within(readyCardsSection).getByText("Ready")).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).getByText("us-west-1"),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).getByText("6/10 GPUs"),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).getByRole("progressbar", { name: /a100/i }),
-			).toHaveAttribute("aria-valuetext", "60%");
-			expect(
-				within(readyCardsSection).getByText("4/5 GPUs"),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).getByRole("progressbar", { name: /v100/i }),
-			).toHaveAttribute("aria-valuetext", "80%");
-		});
-
-		it("shows empty state when no clusters are ready", async () => {
-			server.use(
-				getGetClustersMockHandler([
-					{ clusterName: "c1", status: GetClusterResponseStatus.UNHEALTHY },
-				]),
-			);
-			render();
-			const readyCardsSection = await screen.findByRole("region", {
-				name: "Ready Compute Clusters",
-			});
-			expect(
-				await within(readyCardsSection).findByText("No ready clusters"),
-			).toBeInTheDocument();
-		});
-
-		it("paginates GPU types within a cluster card", async () => {
-			const user = userEvent.setup();
-			server.use(
-				getGetClustersMockHandler([
-					{
-						clusterId: "c1",
-						clusterName: "cluster-1",
-						status: GetClusterResponseStatus.READY,
-						gpuUsage: {
-							A100: { capacity: 10, available: 4 },
-							V100: { capacity: 5, available: 1 },
-							H100: { capacity: 8, available: 8 },
-						},
-					},
-				]),
-			);
-			render();
-			const readyCardsSection = await screen.findByRole("region", {
-				name: "Ready Compute Clusters",
-			});
-			await within(readyCardsSection).findByText("cluster-1");
-			expect(
-				within(readyCardsSection).getByRole("progressbar", { name: /a100/i }),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).getByRole("progressbar", { name: /v100/i }),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).queryByRole("progressbar", { name: /h100/i }),
-			).not.toBeInTheDocument();
-			await user.click(
-				within(readyCardsSection).getByRole("tab", { name: "2" }),
-			);
-			expect(
-				within(readyCardsSection).getByRole("progressbar", { name: /h100/i }),
-			).toBeInTheDocument();
-			expect(
-				within(readyCardsSection).queryByRole("progressbar", { name: /a100/i }),
-			).not.toBeInTheDocument();
 		});
 	});
 });

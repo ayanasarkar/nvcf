@@ -17,9 +17,19 @@ SPDX-License-Identifier: Apache-2.0
  * allocation is filled, then made read-only: after resume it must read
  * back the same (load copies with write access, then restores read-only).
  *
+ * Modes (third argument):
+ *   released: A retains a handle of the 4 GiB (cuMemRetainAllocationHandle)
+ *     and releases it at once, three times, as UCX's memory type check and
+ *     NCCL's buffer registration do. It must still go to the store: a
+ *     DeepSeek decode pod whose KV cache UCX had checked kept ~205 GB per
+ *     GPU after "release", and the driver checkpoint ran out of memory.
+ *   held: A keeps one retained handle. That reference would keep the old
+ *     memory past "release", so it is left to the driver (host memory
+ *     grows), and the data must still come back; 'x' releases it too.
+ *
  * Build: gcc -O2 -I/usr/local/cuda/include -o test_own_cumem test_own_cumem.c \
  *            -L/usr/local/cuda/lib64/stubs -lcuda
- * Run:   LD_PRELOAD=.../libnvsnap_gpushare.so ./test_own_cumem <nvsnap-gpu-suspend> [dev=0]
+ * Run:   LD_PRELOAD=.../libnvsnap_gpushare.so ./test_own_cumem <nvsnap-gpu-suspend> [dev=0] [released|held]
  */
 #include <cuda.h>
 #include <signal.h>
@@ -38,6 +48,8 @@ SPDX-License-Identifier: Apache-2.0
 /* The app: on 'w' fill with the word that follows, on 'r' check it, on
  * 'R' check the read-only allocation, on 'x' unmap and release with its
  * own handle. Replies one byte: 0 ok. */
+static int mode;  /* 0, 1 released, 2 held */
+
 static void child(int dev, int cmd, int rep)
 {
     CUdevice d;
@@ -54,6 +66,12 @@ static void child(int dev, int cmd, int rep)
     CK(cuMemMap(va, SIZE, 0, h, 0));
     CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemSetAccess(va, SIZE, &a, 1));
+    CUmemGenericAllocationHandle rh;
+    for (int i = 0; mode == 1 && i < 3; i++) {
+        CK(cuMemRetainAllocationHandle(&rh, (void *)(va + ((size_t)i << 20))));
+        CK(cuMemRelease(rh));
+    }
+    if (mode == 2) CK(cuMemRetainAllocationHandle(&rh, (void *)va));
     CUmemGenericAllocationHandle h2;
     CUdeviceptr va2;
     CK(cuMemCreate(&h2, RO, &p, 0));
@@ -83,7 +101,7 @@ static void child(int dev, int cmd, int rep)
             for (size_t i = 0; !ok && i < RO / 4; i++) ok = buf[i] != 0x3c3c3c3c;
         } else if (c == 'x') {
             ok = cuMemUnmap(va, SIZE) != CUDA_SUCCESS || cuMemRelease(h) != CUDA_SUCCESS ||
-                 cuMemAddressFree(va, SIZE) != CUDA_SUCCESS;
+                 (mode == 2 && cuMemRelease(rh) != CUDA_SUCCESS) || cuMemAddressFree(va, SIZE) != CUDA_SUCCESS;
         }
         if (write(rep, &ok, 1) != 1) exit(2);
     }
@@ -128,8 +146,10 @@ static int fails;
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: %s <nvsnap-gpu-suspend> [dev]\n", argv[0]); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: %s <nvsnap-gpu-suspend> [dev] [released|held]\n", argv[0]); return 1; }
     tool = argv[1];
+    if (argc > 3) mode = !strcmp(argv[3], "released") ? 1 : !strcmp(argv[3], "held") ? 2 : -1;
+    if (mode < 0) { fprintf(stderr, "unknown mode %s\n", argv[3]); return 1; }
     int dev = argc > 2 ? atoi(argv[2]) : 0, c[2], r[2];
     setvbuf(stdout, NULL, _IOLBF, 0);
     snprintf(store, sizeof store, "/tmp/test_own_cumem.XXXXXX");
@@ -149,7 +169,10 @@ int main(int argc, char **argv)
     if (suspended) {
         during = rss_kib();
         printf("  resident memory: %ld MiB before, %ld MiB suspended\n", before >> 10, during >> 10);
-        EXPECT(during - before < (long)(SIZE >> 10) / 2, "the allocation went to the store, not into host memory");
+        if (mode == 2)
+            EXPECT(during - before >= (long)(SIZE >> 10) / 2, "held: the allocation was left to the driver checkpoint");
+        else
+            EXPECT(during - before < (long)(SIZE >> 10) / 2, "the allocation went to the store, not into host memory");
         /* Resume even after a failure: the holder keeps A frozen until then. */
         EXPECT(run("resume") == 0, "resume");
     }

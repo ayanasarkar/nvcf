@@ -15,66 +15,48 @@
  * limitations under the License.
  */
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DetailList } from "./DetailList";
 
 describe("DetailList", () => {
-	it("renders a label and string value", () => {
-		render(<DetailList items={[{ label: "Name", value: "my-function" }]} />);
-		expect(screen.getByText("Name")).toBeInTheDocument();
-		expect(screen.getByText("my-function")).toBeInTheDocument();
-	});
-
-	it("renders an em dash when value is undefined", () => {
-		render(<DetailList items={[{ label: "Description" }]} />);
-		expect(screen.getByText("—")).toBeInTheDocument();
-	});
-
-	it("renders an em dash when value is null", () => {
-		render(<DetailList items={[{ label: "Description", value: null }]} />);
-		expect(screen.getByText("—")).toBeInTheDocument();
-	});
-
-	it("renders a number value as text", () => {
+	it("pairs each label with its value", () => {
 		render(<DetailList items={[{ label: "Port", value: 8080 }]} />);
-		expect(screen.getByText("8080")).toBeInTheDocument();
+		expect(screen.getByRole("term")).toHaveTextContent("Port");
+		expect(screen.getByRole("definition")).toHaveTextContent("8080");
 	});
 
-	it("renders a ReactNode value directly", () => {
+	it.each([
+		["undefined", undefined],
+		["null", null],
+		["an empty string", ""],
+		["an empty list", []],
+	])("shows Not provided when the value is %s", (_, value) => {
+		render(<DetailList items={[{ label: "Description", value }]} />);
+		expect(
+			within(screen.getByRole("definition")).getByText("Not provided"),
+		).toBeInTheDocument();
+	});
+
+	it("lists each value of a multi-value field separately", () => {
 		render(
 			<DetailList
-				items={[
-					{ label: "Status", value: <span data-testid="badge">Active</span> },
-				]}
+				items={[{ label: "Regions", value: ["us-east-1", "eu-west-1"] }]}
 			/>,
 		);
-		expect(screen.getByTestId("badge")).toBeInTheDocument();
-		expect(screen.getByText("Active")).toBeInTheDocument();
+		const definition = within(screen.getByRole("definition"));
+		expect(definition.getByText("us-east-1")).toBeInTheDocument();
+		expect(definition.getByText("eu-west-1")).toBeInTheDocument();
 	});
 
-	it("skips false entries in the items array", () => {
-		render(
-			<DetailList
-				items={[
-					{ label: "Name", value: "my-function" },
-					false,
-					{ label: "Port", value: 8080 },
-				]}
-			/>,
-		);
-		expect(screen.getByText("Name")).toBeInTheDocument();
-		expect(screen.getByText("Port")).toBeInTheDocument();
-	});
-
-	it("renders a tooltip trigger when tooltip is provided", () => {
+	it("explains a field when it has a tooltip", () => {
 		render(
 			<DetailList
 				items={[
 					{
 						label: "Rate Limit",
 						value: "100/min",
-						tooltip: <span>Tooltip content</span>,
+						tooltip: "Requests per minute",
 					},
 				]}
 			/>,

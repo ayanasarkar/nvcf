@@ -117,37 +117,34 @@ func TestOutboundChatRequestBodyForwardsClientFieldsVerbatim(t *testing.T) {
 	require.NotContains(t, outbound, "debug")
 }
 
-func TestOutboundChatRequestBodyKeepsStreamingClientStreamOptions(t *testing.T) {
+func TestOutboundChatRequestBody_StreamingClient_RequestsUsage(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name              string
-		body              string
+		streamOptions     string
 		wantStreamOptions string
 	}{
+		{"omitted", ``, `{"include_usage":true}`},
+		{"null", `,"stream_options":null`, `{"include_usage":true}`},
+		{"empty object", `,"stream_options":{}`, `{"include_usage":true}`},
 		{
-			name:              "client options kept verbatim",
-			body:              `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":false,"continuous_usage_stats":true}}`,
-			wantStreamOptions: `{"include_usage":false,"continuous_usage_stats":true}`,
+			"false overridden, other members kept",
+			`,"stream_options":{"include_usage":false,"continuous_usage_stats":true}`,
+			`{"include_usage":true,"continuous_usage_stats":true}`,
 		},
-		{
-			name: "no options added",
-			body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`,
-		},
+		{"true kept", `,"stream_options":{"include_usage":true}`, `{"include_usage":true}`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			body, err := outboundChatRequestBody(normalizedChatRequestFromBody(t, tt.body), true)
+			clientBody := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true` + tt.streamOptions + `}`
+			body, err := outboundChatRequestBody(normalizedChatRequestFromBody(t, clientBody), true)
 			require.NoError(t, err)
 
 			outbound := decodeJSONObject(t, body)
-			if tt.wantStreamOptions == "" {
-				require.NotContains(t, outbound, "stream_options")
-				return
-			}
 			require.JSONEq(t, tt.wantStreamOptions, string(outbound["stream_options"]))
 		})
 	}
@@ -338,7 +335,7 @@ func TestStargateProviderStreamCarriesRawUpstreamChunks(t *testing.T) {
 
 	outbound := decodeJSONObject(t, captured)
 	require.JSONEq(t, `{"enable_thinking":false}`, string(outbound["chat_template_kwargs"]))
-	require.NotContains(t, outbound, "stream_options")
+	require.JSONEq(t, `{"include_usage":true}`, string(outbound["stream_options"]))
 }
 
 func TestStargateProviderCompleteCarriesUnmodeledChunkMembers(t *testing.T) {

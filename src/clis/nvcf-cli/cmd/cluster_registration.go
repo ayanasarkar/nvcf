@@ -406,6 +406,12 @@ func getICMSURL(cmd *cobra.Command, config *client.Config) string {
 	if icmsURL != "" {
 		return icmsURL
 	}
+	return configuredICMSURL(config)
+}
+
+// configuredICMSURL picks the ICMS URL from configuration alone:
+// NVCF_ICMS_URL, then icms_url, then the URL derived from the API URL.
+func configuredICMSURL(config *client.Config) string {
 	if v := os.Getenv("NVCF_ICMS_URL"); v != "" {
 		return v
 	}

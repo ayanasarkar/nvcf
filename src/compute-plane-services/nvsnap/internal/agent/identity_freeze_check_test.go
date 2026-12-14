@@ -152,7 +152,7 @@ func TestCaptureGroup_IdentityNotConfirmedFails(t *testing.T) {
 	other.OwnerReferences[0].UID = "rs2"
 	agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 		Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
-	kc := fake.NewSimpleClientset(leader, other, agentPod)
+	kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
 	a := idAgent(kc, true)
 	a.seedDrivers()
 	checkpointMember = func(_ *Agent, _ context.Context, req CheckpointRequest) (*CheckpointResult, error) {

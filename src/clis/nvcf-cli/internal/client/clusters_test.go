@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -424,4 +426,190 @@ func TestDeleteCluster(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEmpty(t, receivedHost)
 	})
+}
+
+func TestListClusterGroups(t *testing.T) {
+	const body = `{"clusterGroups":[{"id":"cg-1","name":"ncp-local","ncaId":"nca/one","gpus":[{"name":"H100"}],"clusters":[{"id":"cl-1","name":"ncp-local"}]}]}`
+
+	// The CLI's auth transports pick an NVCF credential per request. The ICMS
+	// call must keep the credential it was given, so a function API key is
+	// never sent to ICMS in its place.
+	for _, tc := range []struct {
+		name      string
+		transport func(base http.RoundTripper) http.RoundTripper
+	}{
+		{"no auth transport", func(base http.RoundTripper) http.RoundTripper { return base }},
+		{"multi-token transport", func(base http.RoundTripper) http.RoundTripper {
+			return newMultiTokenTransport("nvapi-function-key", "admin-token", base)
+		}},
+		{"single bearer transport", func(base http.RoundTripper) http.RoundTripper {
+			return &BearerTokenTransport{Token: "nvapi-function-key", Base: base}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/v1/si/accounts/nca%2Fone/clusterGroups", r.URL.EscapedPath())
+				assert.Equal(t, "Bearer nvapi-icms-key", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Accept"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			c := newTestClient(&http.Client{Transport: tc.transport(server.Client().Transport)})
+			got, err := c.ListClusterGroups(context.Background(), server.URL, "nca/one", "nvapi-icms-key")
+			require.NoError(t, err)
+			require.Len(t, got.ClusterGroups, 1)
+			group := got.ClusterGroups[0]
+			assert.Equal(t, "cg-1", group.ID)
+			assert.Equal(t, "ncp-local", group.Name)
+			assert.Equal(t, []GPU{{Name: "H100"}}, group.GPUs)
+			assert.Equal(t, []Cluster{{ID: "cl-1", Name: "ncp-local"}}, group.Clusters)
+		})
+	}
+
+	t.Run("returns the ICMS status and body on error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"Access Denied"}`))
+		}))
+		defer server.Close()
+
+		c := newTestClient(server.Client())
+		got, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "admin-token")
+		assert.Nil(t, got)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ICMS API error 403")
+		assert.Contains(t, err.Error(), "Access Denied")
+	})
+
+	t.Run("reports malformed JSON", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`not-json`))
+		}))
+		defer server.Close()
+
+		c := newTestClient(server.Client())
+		_, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "admin-token")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode response")
+	})
+}
+
+// Go drops Authorization on a redirect to another host, and the NVCF
+// transports would fill the empty header with an NVCF credential. ICMS calls
+// must therefore not follow a redirect off the configured origin.
+func TestICMSRequestsRefuseRedirectToAnotherOrigin(t *testing.T) {
+	var leaked []string
+	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		leaked = append(leaked, r.Header.Get("Authorization"))
+	}))
+	defer target.Close()
+	// The ICMS server listens on 127.0.0.1; "localhost" is another host to Go.
+	otherHost := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+	icms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost+r.URL.Path, http.StatusFound)
+	}))
+	defer icms.Close()
+	c := newTestClient(&http.Client{Transport: newMultiTokenTransport("nvapi-function-key", "admin-token", http.DefaultTransport)})
+
+	t.Run("cluster-group listing", func(t *testing.T) {
+		_, err := c.ListClusterGroups(context.Background(), icms.URL, "nvcf-default", "nvapi-icms-key")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing ICMS redirect")
+	})
+	t.Run("other ICMS requests", func(t *testing.T) {
+		_, err := c.ListClusters(context.Background(), icms.URL, "nvcf-default")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing ICMS redirect")
+	})
+	assert.Empty(t, leaked, "no request may reach the other origin")
+}
+
+func TestListClusterGroupsFollowsSameOriginRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/moved" {
+			http.Redirect(w, r, "/moved", http.StatusFound)
+			return
+		}
+		assert.Equal(t, "Bearer nvapi-icms-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"clusterGroups":[{"id":"cg-1"}]}`))
+	}))
+	defer server.Close()
+	c := newTestClient(&http.Client{Transport: newMultiTokenTransport("nvapi-function-key", "admin-token", http.DefaultTransport)})
+
+	got, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "nvapi-icms-key")
+
+	require.NoError(t, err)
+	require.Len(t, got.ClusterGroups, 1)
+}
+
+func TestICMSRedirectAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"https://sis.example.test", "https://sis.example.test/v1/other", true},
+		{"https://sis.example.test", "https://SIS.example.test:443/v1", true},
+		{"http://sis.example.test:8080", "http://sis.example.test:8080/v1", true},
+		{"http://sis.example.test", "https://sis.example.test/v1", true},
+		{"http://sis.example.test:80", "https://sis.example.test:443/v1", true},
+		{"https://sis.example.test", "https://other.example.test/v1", false},
+		{"https://sis.example.test", "https://api.sis.example.test/v1", false},
+		{"https://sis.example.test", "https://sis.example.test:8443/v1", false},
+		{"https://sis.example.test", "http://sis.example.test/v1", false},
+		{"http://sis.example.test:8080", "https://sis.example.test:8443/v1", false},
+		{"http://sis.example.test:8080", "https://sis.example.test/v1", false},
+	} {
+		t.Run(tc.from+" -> "+tc.to, func(t *testing.T) {
+			from, err := url.Parse(tc.from)
+			require.NoError(t, err)
+			to, err := url.Parse(tc.to)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, icmsRedirectAllowed(from, to))
+		})
+	}
+}
+
+func TestCheckICMSRedirectStopsAfterTheLimit(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://sis.example.test/v1", nil)
+	via := make([]*http.Request, maxICMSRedirects)
+	for i := range via {
+		via[i] = req
+	}
+	err := checkICMSRedirect(req, via)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stopped after 10 ICMS redirects")
+}
+
+// checkICMSRedirect sees the original request first in via and the latest hop
+// last. Each case is a whole redirect chain ending in the hop being checked.
+func TestCheckICMSRedirectChains(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chain   []string
+		wantErr string
+	}{
+		{"upgrade to HTTPS", []string{"http://sis.example.test", "https://sis.example.test/v1"}, ""},
+		{"stay on HTTPS after the upgrade", []string{"http://sis.example.test", "https://sis.example.test/v1", "https://sis.example.test/v2"}, ""},
+		{"return to HTTP after the upgrade", []string{"http://sis.example.test", "https://sis.example.test/v1", "http://sis.example.test/v2"}, "may not leave HTTPS"},
+		{"stay on the configured HTTP origin", []string{"http://sis.example.test:8080", "http://sis.example.test:8080/v1", "http://sis.example.test:8080/v2"}, ""},
+		{"leave the origin on a later hop", []string{"https://sis.example.test", "https://sis.example.test/v1", "https://other.example.test/v2"}, "refusing ICMS redirect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var via []*http.Request
+			for _, hop := range tc.chain[:len(tc.chain)-1] {
+				via = append(via, httptest.NewRequest(http.MethodGet, hop, nil))
+			}
+			err := checkICMSRedirect(httptest.NewRequest(http.MethodGet, tc.chain[len(tc.chain)-1], nil), via)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }

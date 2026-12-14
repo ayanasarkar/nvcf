@@ -830,12 +830,12 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 		// Recorded like a pod hold (pod_hold.go), so the next run of an
 		// agent that stops mid-dump thaws it.
 		record := a.holdRecordPath(fmt.Sprintf("pidns-dump-%d", hostPID))
-		if err := writeHoldRecord(record, []string{cg}); err != nil {
+		if err := record.write([]string{cg}); err != nil {
 			return false, fmt.Errorf("pid-namespace dump: record the freeze: %w", err)
 		}
 		if err := setFrozen(cg, true); err != nil {
 			_ = setFrozen(cg, false)
-			_ = os.Remove(record)
+			record.remove()
 			return false, fmt.Errorf("pid-namespace dump: stop the container: %w", err)
 		}
 		// criu leaves the cgroup as it found it, frozen.

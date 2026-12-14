@@ -191,13 +191,6 @@ func TestMultiTokenTransportIsAdminOperation(t *testing.T) {
 			expected: false,
 			reason:   "Queue position can use API key",
 		},
-		{
-			name:     "List cluster groups",
-			method:   "GET",
-			path:     "/v2/nvcf/clusterGroups",
-			expected: false,
-			reason:   "Cluster groups can use API key",
-		},
 	}
 
 	transport := &multiTokenTransport{
@@ -233,12 +226,6 @@ func TestGetExpectedUserScope(t *testing.T) {
 		path     string
 		expected string
 	}{
-		{
-			name:     "List cluster groups",
-			method:   "GET",
-			path:     "/v2/nvcf/clusterGroups",
-			expected: "list_cluster_groups",
-		},
 		{
 			name:     "Function creation",
 			method:   "POST",
@@ -568,5 +555,39 @@ func TestMultiTokenTransportLogsAccountManagementForAccountsList(t *testing.T) {
 	}
 	if strings.Contains(got, "fallback") {
 		t.Fatalf("admin accounts list must not be logged as a fallback: %q", got)
+	}
+}
+
+// A caller that sets its own credential, such as ICMS cluster-group listing,
+// keeps it. Otherwise the transport would replace an ICMS key with the
+// function API key, which ICMS rejects.
+func TestAuthTransportsKeepCallerCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport func(base http.RoundTripper) http.RoundTripper
+	}{
+		{"multi-token", func(base http.RoundTripper) http.RoundTripper {
+			return &multiTokenTransport{apiKey: "api-key", functionToken: "jwt-token", base: base}
+		}},
+		{"single bearer", func(base http.RoundTripper) http.RoundTripper {
+			return &BearerTokenTransport{Token: "api-key", Base: base}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockBase := &mockRoundTripper{}
+			reqURL, err := url.Parse("https://sis.example.test/v1/si/accounts/nvcf-default/clusterGroups")
+			if err != nil {
+				t.Fatalf("Failed to parse URL: %v", err)
+			}
+			req := &http.Request{Method: http.MethodGet, URL: reqURL, Header: make(http.Header)}
+			req.Header.Set("Authorization", "Bearer icms-key")
+
+			if _, err := tc.transport(mockBase).RoundTrip(req); err != nil {
+				t.Fatalf("RoundTrip failed: %v", err)
+			}
+			if mockBase.capturedAuth != "Bearer icms-key" {
+				t.Fatalf("caller credential replaced: got %q", mockBase.capturedAuth)
+			}
+		})
 	}
 }

@@ -85,8 +85,10 @@ func TestObjectStoreBackendExportsEverySegmentEndToEnd(t *testing.T) {
 		[]string{uploadertest.RequestEnd("b", 2)},
 	)
 	env := spoolEnv(t, spool.Dir, map[string]string{
-		config.EnvBackend:              string(config.BackendObjectStore),
-		config.EnvObjectStoreBucket:    "traces",
+		config.EnvBackend:           string(config.BackendObjectStore),
+		config.EnvObjectStoreBucket: "traces",
+		// Objectstore has one destination and does not opt into concurrent submits.
+		config.EnvLaneConcurrency:      "1",
 		config.EnvObjectStoreRegion:    "us-east-1",
 		config.EnvObjectStoreEndpoint:  server.URL,
 		config.EnvObjectStorePathStyle: "true",

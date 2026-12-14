@@ -15,9 +15,11 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
@@ -26,6 +28,8 @@ use stargate_protocol::parse_explicit_http_uri;
 
 use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
 use tracing::warn;
+
+use crate::stats::PylonMetrics;
 
 use super::grpc_endpoint::{
     StargateGrpcEndpoint, classify_stargate_grpc_certificate_failure, grpc_error_chain,
@@ -43,20 +47,32 @@ pub(super) struct WatchEndpointSnapshot {
 pub(super) struct WatchEndpointUpdate {
     pub(super) watch_url: String,
     pub(super) generation: u64,
-    pub(super) snapshot: Option<WatchEndpointSnapshot>,
+    pub(super) snapshot: WatchEndpointSnapshot,
 }
 
 pub(super) struct WatchedEndpoint {
     pub(super) generation: u64,
     pub(super) task: OwnedTask,
+    /// The last snapshot this watch sent. A reconnect keeps it, including its
+    /// watch URLs, until the new watch sends one.
     pub(super) snapshot: Option<WatchEndpointSnapshot>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct WatchDiscoveryConfig {
+    pub(super) cluster_id: String,
+    pub(super) grpc_tls_ca_cert_pem: Option<Vec<u8>>,
+    /// Longest wait to open a watch or to receive its next snapshot. `None`
+    /// waits without a bound.
+    pub(super) idle_timeout: Option<Duration>,
+    pub(super) metrics: Option<Arc<PylonMetrics>>,
 }
 
 const INITIAL_WATCH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) async fn run_watch_stargate_discovery(
     seeds: Vec<String>,
-    grpc_tls_ca_cert_pem: Option<Vec<u8>>,
+    config: WatchDiscoveryConfig,
     topology_tx: watch::Sender<RegistrationRouterTopology>,
     stop: CancellationToken,
 ) {
@@ -96,12 +112,12 @@ pub(super) async fn run_watch_stargate_discovery(
                 .expect("watch endpoint generation counter overflowed");
             let task = OwnedTask::spawn_child("watch stargate endpoint", &stop, {
                 let watch_url = watch_url.clone();
-                let grpc_tls_ca_cert_pem = grpc_tls_ca_cert_pem.clone();
+                let config = config.clone();
                 let endpoint_updates_tx = endpoint_updates_tx.clone();
                 move |endpoint_stop| {
                     watch_stargate_endpoint(
                         watch_url,
-                        grpc_tls_ca_cert_pem,
+                        config,
                         generation,
                         endpoint_updates_tx,
                         endpoint_stop,
@@ -153,7 +169,7 @@ pub(super) async fn stop_watched_endpoint(endpoint: WatchedEndpoint) {
 
 async fn watch_stargate_endpoint(
     watch_url: String,
-    grpc_tls_ca_cert_pem: Option<Vec<u8>>,
+    config: WatchDiscoveryConfig,
     generation: u64,
     endpoint_updates_tx: mpsc::Sender<WatchEndpointUpdate>,
     stop: CancellationToken,
@@ -170,36 +186,46 @@ async fn watch_stargate_endpoint(
             transport = "grpc",
             operation = "watch_stargates",
             endpoint = %target,
+            cluster_id = %config.cluster_id,
             connect_mode = "lazy",
             "attempting Stargate gRPC connection"
         );
-        let stream = match target.channel_endpoint(grpc_tls_ca_cert_pem.as_deref()) {
+        // One deadline covers opening the watch and each wait for its next
+        // snapshot. A network path can drop the connection without a reset,
+        // and then only this deadline ends the wait.
+        let mut deadline = watch_deadline(config.idle_timeout);
+        let stream = match target.channel_endpoint(config.grpc_tls_ca_cert_pem.as_deref()) {
             Ok(endpoint) => {
                 let mut client = StargateControlPlaneClient::new(endpoint.connect_lazy());
-                tokio::select! {
-                    response = client.watch_stargates(WatchStargatesRequest {}) => {
-                        match response {
-                            Ok(response) => {
-                                Some(response.into_inner())
-                            }
-                            Err(error) => {
-                                last_certificate_failure = log_stargate_grpc_certificate_failure(
-                                    &target, "watch_stargates", &error, last_certificate_failure,
-                                );
-                                if classify_stargate_grpc_certificate_failure(&error).is_none() {
-                                    warn!(
-                                        transport = "grpc",
-                                        operation = "watch_stargates",
-                                        endpoint = %target,
-                                        error = %grpc_error_chain(&error),
-                                        "Stargate gRPC operation failed"
-                                    );
-                                }
-                                None
-                            }
-                        }
-                    }
+                let response = tokio::select! {
+                    response = within_deadline(deadline, client.watch_stargates(WatchStargatesRequest {})) => response,
                     _ = stop.cancelled() => return,
+                };
+                match response {
+                    Some(Ok(response)) => Some(response.into_inner()),
+                    Some(Err(error)) => {
+                        last_certificate_failure = log_stargate_grpc_certificate_failure(
+                            &target,
+                            "watch_stargates",
+                            &error,
+                            last_certificate_failure,
+                        );
+                        if classify_stargate_grpc_certificate_failure(&error).is_none() {
+                            warn!(
+                                transport = "grpc",
+                                operation = "watch_stargates",
+                                endpoint = %target,
+                                cluster_id = %config.cluster_id,
+                                error = %grpc_error_chain(&error),
+                                "Stargate gRPC operation failed"
+                            );
+                        }
+                        None
+                    }
+                    None => {
+                        record_watch_timeout(&config, &target, "watch_stargates");
+                        None
+                    }
                 }
             }
             Err(error) => {
@@ -214,6 +240,7 @@ async fn watch_stargate_endpoint(
                         transport = "grpc",
                         operation = "watch_stargates",
                         endpoint = %target,
+                        cluster_id = %config.cluster_id,
                         error = %grpc_error_chain(error.as_ref()),
                         "Stargate gRPC operation failed"
                     );
@@ -221,52 +248,57 @@ async fn watch_stargate_endpoint(
                 None
             }
         };
+        // A watch that ends, fails or times out sends no update, so the last
+        // snapshot stays until the new watch sends one. Dropping it would also
+        // drop healthy registrations, and for a seed, every remote watch.
         if let Some(mut stream) = stream {
             loop {
-                let Some(message) = stop.run_until_cancelled(stream.message()).await else {
-                    return;
+                let message = tokio::select! {
+                    message = within_deadline(deadline, stream.message()) => message,
+                    _ = stop.cancelled() => return,
                 };
-                let snapshot = match message {
-                    Ok(Some(response)) => {
+                match message {
+                    Some(Ok(Some(response))) => {
                         last_certificate_failure = None;
-                        Some(watch_endpoint_snapshot_from_response(&watch_url, response))
+                        deadline = watch_deadline(config.idle_timeout);
+                        let update = WatchEndpointUpdate {
+                            watch_url: watch_url.clone(),
+                            generation,
+                            snapshot: watch_endpoint_snapshot_from_response(
+                                &watch_url,
+                                &config.cluster_id,
+                                response,
+                            ),
+                        };
+                        if !send_watch_endpoint_update(&endpoint_updates_tx, update, &stop).await {
+                            return;
+                        }
                     }
-                    Ok(None) => {
+                    Some(Ok(None)) => {
                         warn!(
                             transport = "grpc",
                             operation = "watch_stargates_stream",
                             endpoint = %target,
+                            cluster_id = %config.cluster_id,
                             "Stargate discovery response stream ended"
                         );
-                        None
+                        break;
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         warn!(
                             transport = "grpc",
                             operation = "watch_stargates_stream",
                             endpoint = %target,
+                            cluster_id = %config.cluster_id,
                             error = %grpc_error_chain(&error),
                             "Stargate gRPC operation failed"
                         );
-                        None
+                        break;
                     }
-                };
-                let disconnected = snapshot.is_none();
-                if !send_watch_endpoint_update(
-                    &endpoint_updates_tx,
-                    WatchEndpointUpdate {
-                        watch_url: watch_url.clone(),
-                        generation,
-                        snapshot,
-                    },
-                    &stop,
-                )
-                .await
-                {
-                    return;
-                }
-                if disconnected {
-                    break;
+                    None => {
+                        record_watch_timeout(&config, &target, "watch_stargates_stream");
+                        break;
+                    }
                 }
             }
         }
@@ -279,6 +311,40 @@ async fn watch_stargate_endpoint(
             return;
         }
     }
+}
+
+/// A timeout too large to represent as an instant waits without a bound.
+pub(super) fn watch_deadline(idle_timeout: Option<Duration>) -> Option<Instant> {
+    idle_timeout.and_then(|idle_timeout| Instant::now().checked_add(idle_timeout))
+}
+
+/// Returns `None` when the deadline passes before the future completes.
+async fn within_deadline<T>(
+    deadline: Option<Instant>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+fn record_watch_timeout(
+    config: &WatchDiscoveryConfig,
+    target: &StargateGrpcEndpoint,
+    operation: &'static str,
+) {
+    if let Some(metrics) = &config.metrics {
+        metrics.observe_watch_stargates_timeout();
+    }
+    warn!(
+        transport = "grpc",
+        operation,
+        endpoint = %target,
+        cluster_id = %config.cluster_id,
+        idle_timeout_ms = config.idle_timeout.unwrap_or_default().as_millis(),
+        "Stargate discovery watch sent nothing within the idle timeout; reconnecting"
+    );
 }
 
 pub(super) async fn send_watch_endpoint_update(
@@ -303,12 +369,13 @@ pub(super) fn apply_watch_endpoint_update(
     else {
         return false;
     };
-    endpoint.snapshot = update.snapshot;
+    endpoint.snapshot = Some(update.snapshot);
     true
 }
 
 pub(super) fn watch_endpoint_snapshot_from_response(
     watch_url: &str,
+    cluster_id: &str,
     response: WatchStargatesResponse,
 ) -> WatchEndpointSnapshot {
     WatchEndpointSnapshot {
@@ -329,6 +396,7 @@ pub(super) fn watch_endpoint_snapshot_from_response(
                     Err(error) => {
                         warn!(
                             source_watch_url = watch_url,
+                            cluster_id,
                             rejected_watch_url_index,
                             %error,
                             "ignoring invalid recursive Stargate Watch URI"

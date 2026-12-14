@@ -30,6 +30,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,6 +40,9 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	k8sevents "k8s.io/client-go/tools/record"
@@ -65,6 +69,16 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// RecordDir holds the records startup recovery reads (recoveryRecords:
+	// pod holds, capture markers), in a directory no data root change can
+	// move or hide (the chart mounts the host's /run/nvsnap). Empty keeps
+	// them under CheckpointDir only, where agents before it kept them.
+	RecordDir string
+	// PreviousCheckpointDirs are earlier checkpoint directories, as the
+	// agent sees them (read-write mounts). Each record is also written
+	// there, for an agent rolled back to one of them, and recovery reads
+	// them.
+	PreviousCheckpointDirs []string
 	// CRIUGhostLimit bounds, in bytes, the contents of one deleted file a
 	// dump saves (criu --ghost-limit); 0 is defaultGhostLimit.
 	CRIUGhostLimit int64
@@ -330,6 +344,16 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// markers serializes capture markers between a capture's start and
+	// end and startup recovery (capture_marker.go); epoch names this run.
+	markers struct {
+		mu    sync.Mutex
+		once  sync.Once
+		epoch string
+		// seen: when this run first judged each marker by its pod.
+		seen map[string]time.Time
+	}
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
@@ -357,6 +381,9 @@ type Agent struct {
 	// leavingIgnored holds the leaving listings admission ignored and
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
+	// recordNotUsedSeen holds the group records admission found and did
+	// not use, with why, each logged once (recordNotUsed).
+	recordNotUsedSeen sync.Map
 
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
@@ -672,6 +699,10 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// API routes
 	router.HandleFunc("/health", a.healthHandler).Methods("GET")
+	// Readiness: a running agent is ready. An agent whose data is on the
+	// image filesystem never gets here; it serves ServeDataFSBlocked,
+	// whose /ready fails (data_fs_guard.go).
+	router.HandleFunc("/ready", readyHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoint", a.checkpointHandler).Methods("POST")
 	// Multi-node gpushare: a group checkpoint drives one fabric session; the
 	// fabric routes serve this node's pods in a session to that driver.
@@ -1160,6 +1191,16 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
+	relDir, _ := filepath.Rel(checkpointDir, targetDir)
+	relDir = filepath.ToSlash(relDir)
+	if !serves(relDir, true) {
+		http.Error(w, "failed to read directory", http.StatusNotFound)
+		return
+	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -1175,7 +1216,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	files := make([]fileEntry, 0, len(entries))
 	for _, entry := range entries {
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1222,6 +1263,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1243,7 +1288,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
-		if nodeLocalCheckpointFile(rel) {
+		if nodeLocalCheckpointFile(rel) || !serves(filepath.ToSlash(rel), false) {
 			return nil
 		}
 		files = append(files, manifestFile{
@@ -1266,6 +1311,34 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		"file_count":    len(files),
 		"files":         files,
 	})
+}
+
+// peerCachedirRefusedSpan traces a peer request refused for a cachedir
+// capture the receiving side would refuse.
+const peerCachedirRefusedSpan = "peer.cachedir_refused"
+
+// peerServes is cachedirServed for a peer API handler: what of checkpoint
+// id it may serve (all of a checkpoint that is not a cachedir capture);
+// false, with 404 written, for a cachedir capture this node may not serve.
+// fresh judges the tree as it is now (the manifest and listing requests a
+// fetch starts with); a file request uses the set last judged, and a file
+// gone since is not found when it is opened.
+func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fresh bool) (func(rel string, dir bool) bool, bool) {
+	serves, cachedir := a.cachedirServed(id, fresh)
+	switch {
+	case !cachedir:
+		return func(string, bool) bool { return true }, true
+	case serves == nil:
+		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
+			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
+		span.SetStatus(codes.Error, "cachedir capture refused")
+		span.End()
+		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
+			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
+		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		return nil, false
+	}
+	return serves, true
 }
 
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
@@ -1329,6 +1402,12 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	if serves, ok := a.peerServes(w, r, id, false); !ok {
+		return
+	} else if !serves(filepath.ToSlash(relPath), false) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
 
 	// Resolve + boundary-check the path, following symlinks so a link
 	// committed inside the checkpoint tree can't escape it (nvsnap#92).
@@ -1388,8 +1467,12 @@ func (a *Agent) modelHostRoot() string {
 	if a.config.ModelVolume.HostRoot != "" {
 		return a.config.ModelVolume.HostRoot
 	}
-	return "/var/lib/containerd/nvsnap-models"
+	return defaultModelVolumeHostRoot
 }
+
+// defaultModelVolumeHostRoot is the model volume bind root when
+// --model-volume-host-root is unset (the chart always sets it).
+const defaultModelVolumeHostRoot = "/var/lib/containerd/nvsnap-models"
 
 // modelVolumeTenantLabel is the tenant label model volumes are scoped by:
 // the model volume's own when set, else the agent's, so one setting

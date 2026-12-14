@@ -94,6 +94,9 @@ const (
 	// PointStrandedReleased is after an operator release of stranded
 	// batches is recorded and before its request is removed.
 	PointStrandedReleased = "stranded-released"
+	// PointAutoReleased follows a visible automatic release record, before
+	// the next pass can batch its members, including after member failures.
+	PointAutoReleased = "auto-released"
 )
 
 // Options tunes an Uploader beyond its configuration.
@@ -115,9 +118,10 @@ type Options struct {
 	// name.
 	Holder string
 	// Point, when set, is called at each named point. Only tests set it.
-	// It may be called from intake and a submit at the same time.
+	// It may be called from intake, polling and multiple destination submits
+	// at the same time.
 	Point func(name string)
-	// Now, when set, replaces the clock that ages jobs. Only tests set it.
+	// Now, when set, replaces the journal and job-aging clock. Only tests set it.
 	Now func() time.Time
 	// Volume, when set, reports the spool's size instead of the file system.
 	// Only tests set it.
@@ -176,12 +180,15 @@ type Uploader struct {
 	// shares. Only enforceDiskBounds sets it, under the submit lock.
 	guardRound *cleanup.Cleaner
 
-	// Each stage has its own lock, so polling never waits behind a slow
-	// submit or a long intake. Close takes them all, in this order.
+	// Each stage has its own lock, so polling does not wait
+	// behind a slow submit or a long intake. Close takes them in this order.
 	intakeMu  sync.Mutex
 	submitMu  sync.Mutex
 	pollMu    sync.Mutex
 	cleanupMu sync.Mutex
+	// faultMu makes the segment fault read, decision and increment atomic
+	// across destination submits and polling.
+	faultMu sync.Mutex
 	// openFilesMu serializes metadata scans and their gauge observations.
 	openFilesMu sync.Mutex
 	openFiles   map[string]openFileObservation
@@ -192,16 +199,32 @@ type Uploader struct {
 	// Submits read it under the submit lock, which intake does not hold, so
 	// it is atomic and each use loads it once.
 	backlog atomic.Pointer[backlogSubmits]
+	// uploadsMu keeps the in-flight count and gauge observations ordered.
+	uploadsMu       sync.Mutex
+	uploadsInFlight int
+	// jobAgesMu serializes each age snapshot through gauge publication.
+	jobAgesMu sync.Mutex
 	// stateMu guards the maps below, which several stages share.
 	stateMu    sync.Mutex
 	solo       map[string]bool
 	lastPolled map[string]time.Time
+	// releaseGrace records the first opportunity to admit a stranded batch.
+	// A zero entry means a release write failed and cannot suppress the gauge.
+	releaseGrace       map[string]time.Time
+	releaseExemptUntil map[string]time.Time
+	// The first poll initializes legacy admission grace before the gauge runs.
+	releaseGaugeReady bool
 	// unsaved holds job ids the journal could not record yet, by batch.
 	unsaved map[string]string
 	// unsent holds batches that were recorded but never sent and whose
 	// release the journal refused.
 	unsent   map[string]bool
 	draining atomic.Bool
+	drainMu  sync.Mutex
+	// Release admission history and status decisions are protected by pollMu.
+	autoReleases        []autoReleaseAdmission
+	lastStatus          map[string]autoReleaseStatus
+	autoReleaseDeferred map[string]bool
 	// evictDue is set by the spool check when segments must be evicted.
 	// Intake evicts at its next segment boundary, never mid-prepare.
 	evictDue atomic.Bool
@@ -211,6 +234,12 @@ type Uploader struct {
 // checks everything that does not touch the spool, so a wiring mistake
 // fails at startup.
 func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploader, error) {
+	if cfg.LaneConcurrency < 0 || cfg.LaneConcurrency > config.MaxLaneConcurrency {
+		return nil, fmt.Errorf("%s must be from 1 to %d (zero uses the default for a hand-built Config)", config.EnvLaneConcurrency, config.MaxLaneConcurrency)
+	}
+	if cfg.LaneConcurrency == 0 {
+		cfg.LaneConcurrency = config.DefaultLaneConcurrency
+	}
 	if client == nil {
 		return nil, errors.New("request trace uploader needs a backend")
 	}
@@ -226,6 +255,7 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 		metrics = discardMetrics{}
 	}
 	metrics = telemetry.Safe(metrics)
+	metrics.Set(telemetry.UploadsInFlight, 0, nil)
 	if cfg.Prepare.Workers < 0 || cfg.Prepare.MemoryBytes < 0 {
 		return nil, fmt.Errorf("prepare workers %d and memory bytes %d must not be negative", cfg.Prepare.Workers, cfg.Prepare.MemoryBytes)
 	}
@@ -276,7 +306,23 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 	if cfg.ScanInterval < 0 || cfg.MaxJobAge < 0 || cfg.PendingJobLimit < 0 {
 		return nil, errors.New("scan interval, max job age and pending job limit must not be negative")
 	}
+	if cfg.StrandedAutoReleases == nil {
+		n := config.DefaultStrandedAutoReleases
+		cfg.StrandedAutoReleases = &n
+	}
+	if cfg.StrandedAutoReleaseWait == 0 {
+		cfg.StrandedAutoReleaseWait = config.DefaultStrandedAutoReleaseWait
+	}
+	if *cfg.StrandedAutoReleases < 0 || *cfg.StrandedAutoReleases > 10 {
+		return nil, fmt.Errorf("%s must be from 0 to 10", config.EnvStrandedAutoReleases)
+	}
+	if cfg.StrandedAutoReleaseWait < time.Minute || cfg.StrandedAutoReleaseWait > 24*time.Hour {
+		return nil, fmt.Errorf("%s must be from 1m to 24h", config.EnvStrandedAutoReleaseWait)
+	}
 	caps := client.Capabilities()
+	if cfg.LaneConcurrency > 1 && !caps.ConcurrentDestinations {
+		return nil, fmt.Errorf("%s greater than 1 requires backend ConcurrentDestinations capability", config.EnvLaneConcurrency)
+	}
 	batchConfig, batchLimits, err := batchSettings(cfg, caps)
 	if err != nil {
 		return nil, err
@@ -333,35 +379,39 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 		tracer = noop.NewTracerProvider().Tracer("")
 	}
 	u := &Uploader{
-		cfg:          cfg,
-		tracer:       tracer,
-		client:       client,
-		caps:         caps,
-		batchConfig:  batchConfig,
-		batchLimits:  batchLimits,
-		name:         string(cfg.Backend),
-		preparer:     preparer,
-		factory:      factory,
-		prepPolicy:   prepPolicy,
-		faults:       faults,
-		policy:       policy,
-		metrics:      metrics,
-		rules:        rules,
-		watch:        newHeaderWatch(preparer.SuppressionActive(), threshold, rules.names()),
-		health:       health.New(),
-		quarantine:   diskguard.NewQuarantine(cfg.QuarantineDir),
-		volume:       opts.Volume,
-		listener:     opts.Listener,
-		ext:          opts.Extension,
-		extraLn:      opts.ExtraListener,
-		holder:       holder,
-		point:        point,
-		now:          now,
-		fingerprints: map[fileIdentity]string{},
-		solo:         map[string]bool{},
-		lastPolled:   map[string]time.Time{},
-		unsaved:      map[string]string{},
-		unsent:       map[string]bool{},
+		cfg:                 cfg,
+		tracer:              tracer,
+		client:              client,
+		caps:                caps,
+		batchConfig:         batchConfig,
+		batchLimits:         batchLimits,
+		name:                string(cfg.Backend),
+		preparer:            preparer,
+		factory:             factory,
+		prepPolicy:          prepPolicy,
+		faults:              faults,
+		policy:              policy,
+		metrics:             metrics,
+		rules:               rules,
+		watch:               newHeaderWatch(preparer.SuppressionActive(), threshold, rules.names()),
+		health:              health.New(),
+		quarantine:          diskguard.NewQuarantine(cfg.QuarantineDir),
+		volume:              opts.Volume,
+		listener:            opts.Listener,
+		ext:                 opts.Extension,
+		extraLn:             opts.ExtraListener,
+		holder:              holder,
+		point:               point,
+		now:                 now,
+		fingerprints:        map[fileIdentity]string{},
+		solo:                map[string]bool{},
+		lastPolled:          map[string]time.Time{},
+		releaseGrace:        map[string]time.Time{},
+		releaseExemptUntil:  map[string]time.Time{},
+		lastStatus:          map[string]autoReleaseStatus{},
+		autoReleaseDeferred: map[string]bool{},
+		unsaved:             map[string]string{},
+		unsent:              map[string]bool{},
 	}
 	if receiver, ok := client.(telemetry.TransportReceiver); ok {
 		receiver.UseTransport(u.wrapTransport)
@@ -459,7 +509,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 		return err
 	}
 	u.sweepSpool(ctx)
-	slog.Info("request trace uploader ready", "backend", u.name)
+	slog.Info("request trace uploader ready", "backend", u.name, "lane_concurrency", u.cfg.LaneConcurrency)
 	readyAt := u.now()
 	u.reportUptime(readyAt)
 
@@ -467,19 +517,15 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// finish and save its job id; the drain timeout bounds it.
 	work, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWork()
-	// The scan loop stops when the drain starts. Polling and the spool
-	// check keep running while the drain waits for a quiet spool, so an
-	// export that finishes frees its space, and stop before the final pass.
-	// Their work runs on rest, which ends with the wait, so a poll still
-	// running then does not use the final pass's time.
-	// A scan in progress at SIGTERM runs on scanning, which ends at the
-	// wait's cutoff, one quiet window before the drain timeout, so a create
-	// it started and that stalls cannot use the final pass's time.
-	stopScan, stopRest := make(chan struct{}), make(chan struct{})
+	// The scan loop stops when the drain starts. Background polling ends
+	// with the quiet wait; the drain then polls on the status interval.
+	// The spool check keeps running throughout delivery. A scan in flight
+	// is canceled at the quiet cutoff so stalled calls leave delivery time.
+	stopScan, stopPoll := make(chan struct{}), make(chan struct{})
 	scanning, stopScanWork := context.WithCancel(work)
 	defer stopScanWork()
-	rest, stopRestWork := context.WithCancel(work)
-	defer stopRestWork()
+	polling, stopPollWork := context.WithCancel(work)
+	defer stopPollWork()
 	// Polling runs on the status interval, apart from scans, so a slow
 	// submit never holds back the confirmation of jobs already created.
 	// It also runs once when the first scan has submitted what it found.
@@ -489,7 +535,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// and has its own context, which ends once the listener has stopped, so
 	// a periodic flush stuck on slow I/O does not take the final flush's
 	// time.
-	var flushLoop, scanLoop, restLoops sync.WaitGroup
+	var flushLoop, scanLoop, pollLoop, spoolLoop sync.WaitGroup
 	periodic, stopPeriodic := context.WithCancel(work)
 	defer stopPeriodic()
 	endFlushLoop := func() {
@@ -504,20 +550,21 @@ func (u *Uploader) Run(ctx context.Context) error {
 		}()
 	}
 	scanLoop.Add(1)
-	restLoops.Add(2)
+	pollLoop.Add(1)
+	spoolLoop.Add(1)
 	go func() {
 		defer scanLoop.Done()
 		u.loop(scanning, stopScan, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
 	}()
 	go func() {
-		defer restLoops.Done()
-		u.loop(rest, stopRest, u.pollInterval(), u.Poll, scanned, nil)
+		defer pollLoop.Done()
+		u.loop(polling, stopPoll, u.pollInterval(), u.Poll, scanned, nil)
 	}()
 	// The spool check runs on its own interval, so a long prepare or submit
 	// never delays it.
 	go func() {
-		defer restLoops.Done()
-		u.loop(rest, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
+		defer spoolLoop.Done()
+		u.loop(work, nil, u.spoolCheckInterval(), func(ctx context.Context) error {
 			u.reportUptime(readyAt)
 			// Job ages come from the journal, so they keep moving while a
 			// poll round waits on slow status calls.
@@ -530,7 +577,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	case <-ctx.Done():
 	case err := <-serveErr:
 		close(stopScan)
-		close(stopRest)
+		close(stopPoll)
 		stopWork()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -538,41 +585,50 @@ func (u *Uploader) Run(ctx context.Context) error {
 		defer stopListener()
 		extDone := u.stopExtension(listenerCtx, flushCtx, stopGated, endFlushLoop)
 		scanLoop.Wait()
-		restLoops.Wait()
+		pollLoop.Wait()
+		spoolLoop.Wait()
 		<-extDone
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
 	u.health.SetReady(false)
-	u.draining.Store(true)
+	// Arm the shutdown budgets before waiting for an automatic release's
+	// journal writes to leave the locked drain boundary.
 	drainBegan := time.Now()
 	stopBy = drainBegan.Add(u.cfg.DrainTimeout)
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
-	// A cancel, as in the wait, so a create cut off here is interrupted.
+	// A cancel, as in the quiet wait, so a cut-off create is interrupted.
 	scanCutoff := time.AfterFunc(u.cfg.DrainTimeout-u.cfg.DrainQuiet, stopScanWork)
 	defer scanCutoff.Stop()
+	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
+	defer stopListener()
 	close(stopScan)
 	// The extension stops taking requests now. It stops beside the quiet
 	// wait, not after it, so the wait does not hold it back. Its requests
-	// finish and its last flush lands before the final intake, so what they
-	// wrote is read. The listener stops by half the drain timeout, and no
-	// later than the wait's cutoff, so the flush and the final pass keep
+	// finish and its last flush lands before the drain may finish, so what
+	// they wrote is read. The listener stops by half the drain timeout, and no
+	// later than the wait's cutoff, so the flush and delivery keep
 	// the rest. Its ungated paths stay served until Run returns.
-	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
-	defer stopListener()
+	// Start the cutoff before waiting on the release lock: the listener
+	// context alone does not cancel in-flight extension request contexts.
 	extDone := u.stopExtension(listenerCtx, work, stopGated, endFlushLoop)
+	u.beginDrain()
 	scanLoop.Wait()
-	u.awaitQuiet(work, drainBegan)
-	stopRestWork()
-	close(stopRest)
-	restLoops.Wait()
-	<-extDone
-	stopListener()
-	if err := u.drain(work); err != nil && work.Err() == nil {
+	stopPollLoop := func() {
+		stopPollWork()
+		close(stopPoll)
+		pollLoop.Wait()
+	}
+	if err := u.drain(work, drainBegan, extDone, stopPollLoop); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))
 	}
-	slog.Info("request trace uploader stopped", "drain_cut_short", work.Err() != nil)
+	cutShort := work.Err() != nil
+	stopWork()
+	spoolLoop.Wait()
+	<-extDone
+	stopListener()
+	slog.Info("request trace uploader stopped", "drain_cut_short", cutShort)
 	return nil
 }
 
@@ -687,7 +743,7 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 		StateDir: u.cfg.StateDir,
 		Holder:   u.holder,
 		LockWait: u.cfg.DrainTimeout + lockMargin,
-	}, journalfs.Options{Counter: counterFor(u.metrics)})
+	}, journalfs.Options{Counter: counterFor(u.metrics), Now: u.now})
 	if reason := journal.NotReadyReason(err); reason != "" {
 		slog.Error("request trace uploader not ready: an operator must look at the journal", "reason", reason, "error", safeError(err))
 		return errNotReady
@@ -703,7 +759,7 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 	if plan.PreparesReset > 0 || plan.BackendResets > 0 {
 		slog.Info("recovered the journal", "prepares_reset", plan.PreparesReset, "backend_resets", plan.BackendResets)
 	}
-	if err := u.reprepareStale(); err != nil {
+	if err := u.reprepareStale(ctx); err != nil {
 		return fmt.Errorf("discard transports prepared under another policy: %w", err)
 	}
 	u.cleaner = cleanup.New(cleanupJournal{store: store, point: u.point}, spoolIndex{dir: u.cfg.SourceDir, sides: u.ext.SidePrefixes}, cleanup.Options{Counter: counterFor(u.metrics)})
@@ -749,3 +805,14 @@ type discardMetrics struct{}
 func (discardMetrics) Add(string, float64, telemetry.Labels)     {}
 func (discardMetrics) Set(string, float64, telemetry.Labels)     {}
 func (discardMetrics) Observe(string, float64, telemetry.Labels) {}
+
+// pointDrainLockAttempt lets tests observe entry before the shared drain lock.
+const pointDrainLockAttempt = "drain-lock-attempt"
+
+// beginDrain marks the shutdown boundary.
+func (u *Uploader) beginDrain() {
+	u.point(pointDrainLockAttempt)
+	u.drainMu.Lock()
+	defer u.drainMu.Unlock()
+	u.draining.Store(true)
+}

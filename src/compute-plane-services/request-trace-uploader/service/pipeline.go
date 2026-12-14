@@ -69,7 +69,7 @@ func (u *Uploader) pass(ctx context.Context, poll bool) error {
 	}
 	var errs []error
 	errs = append(errs, u.locked(&u.intakeMu, func() error {
-		return u.locked(&u.submitMu, func() error { u.enforceDiskBounds(); return u.reprepareStale() })
+		return u.locked(&u.submitMu, func() error { u.enforceDiskBounds(); return u.reprepareStale(ctx) })
 	}))
 	if !u.draining.Load() {
 		errs = append(errs, u.locked(&u.intakeMu, func() error { return u.intakeSubmitting(ctx) }))
@@ -90,25 +90,13 @@ func (u *Uploader) locked(mu *sync.Mutex, run func() error) error {
 }
 
 // Poll polls every open job once and cleans up what is confirmed. Run calls
-// it on the status interval, apart from passes; it takes no lock a submit
-// holds, so a slow submit or a hold never delays a confirmation.
+// it on the status interval, apart from passes. Polling and quarantine do
+// not wait for uploads, which read only their own destination's transports.
 func (u *Uploader) Poll(ctx context.Context) error {
 	if err := u.start(ctx); err != nil {
 		return err
 	}
 	return errors.Join(
-		u.locked(&u.pollMu, func() error { return u.pollRound(ctx) }),
-		u.locked(&u.cleanupMu, func() error { return u.cleanupRound(ctx) }),
-	)
-}
-
-// drain scans the spool one last time, so a segment that closed after the
-// last scan is not left behind, submits what is prepared and what is due
-// again, polls once more and cleans up. ctx carries the drain timeout; what it cuts short stays in
-// the journal and on the spool for the next start.
-func (u *Uploader) drain(ctx context.Context) error {
-	return errors.Join(
-		u.takeClosed(ctx),
 		u.locked(&u.pollMu, func() error { return u.pollRound(ctx) }),
 		u.locked(&u.cleanupMu, func() error { return u.cleanupRound(ctx) }),
 	)
@@ -120,77 +108,268 @@ func (u *Uploader) drain(ctx context.Context) error {
 // drain is retried here once its delay has passed.
 func (u *Uploader) takeClosed(ctx context.Context) error {
 	return errors.Join(
-		u.locked(&u.intakeMu, func() error { return u.intake(ctx, true) }),
+		u.locked(&u.intakeMu, func() error {
+			return errors.Join(
+				u.locked(&u.submitMu, func() error { return u.reprepareStale(ctx) }),
+				u.intake(ctx, true),
+			)
+		}),
 		u.locked(&u.submitMu, func() error { return errors.Join(u.submitPrepared(ctx), u.resend(ctx)) }),
 	)
 }
 
-// drainTick paces the drain's rounds while it waits for the spool to go
-// quiet.
+// drainTick paces delivery rounds during shutdown.
 const drainTick = time.Second
 
-// awaitQuiet runs before the final drain pass. The frontend keeps serving,
-// and writing segments, for a while after the uploader gets SIGTERM, so
-// awaitQuiet keeps taking and submitting the segments that close until the
-// minimum wait has passed since SIGTERM and the active segments have not
-// changed for the quiet window. It stops waiting a
-// quiet window before the drain timeout, keeping that time for the final
-// pass, or when ctx ends. A take or submit still running at that deadline
-// is cut off there, and no round starts at or after it, so neither can use
-// the final pass's time. Run keeps
-// polling on the status interval meanwhile.
-func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
-	quiet := u.cfg.DrainQuiet
-	if quiet <= 0 {
-		return
+// drain keeps taking closed work until the writer is quiet, the extension
+// has flushed, and no work can progress within the remaining budget, or
+// ctx ends. stopPoll joins the background poll loop when the quiet wait
+// ends. Calls while waiting for quiet keep the old cutoff, leaving the remaining
+// budget for delivery even if one of those calls stalls.
+func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan struct{}, stopPoll func()) error {
+	deadline := began.Add(u.cfg.DrainTimeout)
+	if at, ok := ctx.Deadline(); ok && at.Before(deadline) {
+		deadline = at
 	}
-	deadline := began.Add(u.cfg.DrainTimeout - quiet)
-	// A cancel, not a context deadline: a call cut off here is reported as
-	// interrupted, as at the drain timeout, not as a destination timeout.
+	// Leave a short window for the last status call and cleanup, still
+	// bounded by the original drain context.
+	finalPollAt := deadline.Add(-min(100*time.Millisecond, max(0, deadline.Sub(began)/10)))
+	var nextPoll time.Time
+	finalPolled := false
+	lastFault := make(map[string]string)
+	warnChanged := func(message string, err error) {
+		if err == nil {
+			delete(lastFault, message)
+			return
+		}
+		fault := safeError(err)
+		if lastFault[message] != fault {
+			slog.Warn(message, "error", fault)
+			lastFault[message] = fault
+		}
+	}
+	quiet := u.cfg.DrainQuiet
+	cutoff := began.Add(u.cfg.DrainTimeout - quiet)
+	earliest := began.Add(u.cfg.DrainMinWait)
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := time.AfterFunc(time.Until(deadline), cancel)
+	stop := time.AfterFunc(time.Until(cutoff), cancel)
 	defer stop.Stop()
-	// A pause in traffic while the frontend still serves is not quiet.
-	earliest := began.Add(u.cfg.DrainMinWait)
-	tick := min(drainTick, quiet/2)
-	until := "deadline"
-	// over is checked before each spool read: a read started at or past
-	// the deadline would spend the final pass's time. The clock is checked
-	// as well as wait, whose cancel may not have run yet.
-	over := func() bool {
-		if ctx.Err() != nil {
-			until = "cut_short"
-			return true
-		}
-		return wait.Err() != nil || !time.Now().Before(deadline)
-	}
+	waiting := quiet > 0
 	var still stillness
-	if !over() {
+	if waiting {
 		still.observe(u.activeState())
 	}
-	for !over() {
-		if err := u.takeClosed(wait); err != nil && wait.Err() == nil {
-			slog.Warn("take segments closed during the drain", "error", safeError(err))
+	intakeNow := false
+	endWait := func(until string) {
+		waiting = false
+		intakeNow = until == "deadline"
+		cancel()
+		stopPoll()
+		slog.Info("drain stopped waiting for the spool to go quiet", "until", until, "waited_seconds", time.Since(began).Seconds())
+	}
+	if !waiting {
+		stopPoll()
+	}
+	for ctx.Err() == nil {
+		roundBegan := drainRoundStart{wall: time.Now(), policy: u.now()}
+		if waiting && (!time.Now().Before(cutoff) || wait.Err() != nil) {
+			endWait("deadline")
 		}
-		if over() {
-			break
-		}
-		still.observe(u.activeState())
-		now := time.Now()
-		if still.stillFor(now) >= quiet && !now.Before(earliest) {
-			until = "quiet"
-			break
-		}
-		untilQuiet := max(quiet-still.stillFor(now), earliest.Sub(now))
-		timer := time.NewTimer(min(tick, deadline.Sub(now), untilQuiet))
+		// Observe completion before intake: a flush that finishes during
+		// this round must get another intake before we may return.
 		select {
-		case <-wait.Done():
+		case <-extDone:
+			extDone = nil
+		default:
+		}
+		round := ctx
+		if waiting {
+			round = wait
+		}
+		if err := u.takeClosed(round); round.Err() == nil {
+			warnChanged("take segments closed during the drain", err)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if waiting {
+			still.observe(u.activeState())
+			now := time.Now()
+			switch {
+			case !now.Before(cutoff) || wait.Err() != nil:
+				endWait("deadline")
+			case still.stillFor(now) >= quiet && !now.Before(earliest):
+				endWait("quiet")
+			}
+		}
+		polled := false
+		if !waiting {
+			now := time.Now()
+			if !now.Before(nextPoll) || (!finalPolled && !now.Before(finalPollAt)) {
+				if err := u.Poll(ctx); ctx.Err() == nil {
+					warnChanged("drain request trace uploads", err)
+				}
+				nextPoll = time.Now().Add(u.pollInterval())
+				finalPolled = finalPolled || !now.Before(finalPollAt)
+				polled = true
+			} else if err := u.locked(&u.cleanupMu, func() error { return u.cleanupRound(ctx) }); ctx.Err() == nil {
+				warnChanged("clean up drained request traces", err)
+			}
+			pending, err := u.drainPending(deadline)
+			if ctx.Err() == nil {
+				warnChanged("check pending drain work", err)
+			}
+			if extDone == nil && err == nil && !pending {
+				return nil
+			}
+		}
+		delay := u.drainDelay(deadline, roundBegan, polled)
+		if intakeNow {
+			delay = 0
+			intakeNow = false
+		}
+		if waiting {
+			now := time.Now()
+			delay = min(delay, quiet/2, cutoff.Sub(now), max(quiet-still.stillFor(now), earliest.Sub(now)))
+		}
+		if !waiting {
+			delay = min(delay, time.Until(nextPoll))
+			if !finalPolled {
+				delay = min(delay, time.Until(finalPollAt))
+			}
+		}
+		timer := time.NewTimer(max(0, delay))
+		select {
+		case <-ctx.Done():
+		case <-extDone:
 		case <-timer.C:
 		}
 		timer.Stop()
 	}
-	slog.Info("drain stopped waiting for the spool to go quiet", "until", until, "waited_seconds", time.Since(began).Seconds())
+	if waiting {
+		endWait("cut_short")
+	}
+	return ctx.Err()
+}
+
+// Delivery retries and holds use wall time; the breaker uses the policy
+// clock. Keep both round starts so elapsed wakes compare within one clock.
+type drainRoundStart struct {
+	wall, policy time.Time
+}
+
+// Wake for a retry, lane or breaker resume between regular rounds. A wake
+// that elapsed during this round gets one immediate round; older times do
+// not cause a spin. Polling may also release work after delivery finished.
+func (u *Uploader) drainDelay(deadline time.Time, roundBegan drainRoundStart, afterPoll bool) time.Duration {
+	now := time.Now()
+	remaining := deadline.Sub(now)
+	delay := drainTick
+	wakeAt := func(at, began, clockNow time.Time) {
+		until := at.Sub(clockNow)
+		if at.IsZero() || until >= remaining {
+			return
+		}
+		if until > 0 {
+			delay = min(delay, until)
+		} else if at.After(began) {
+			delay = 0
+		}
+	}
+	wakeAt(u.policy.Breaker().ResumeAt(), roundBegan.policy, u.now())
+	// Held(now) hides a hold that expired during this round. Query at the
+	// round's start to retain its wake, including one that delayed a retry.
+	for _, b := range u.store.Batches() {
+		if b.State == journal.StateRetryWait {
+			at := b.NextRetryAt
+			if hold := u.policy.Held(roundBegan.wall, b.Destination); hold.Until.After(at) {
+				at = hold.Until
+			}
+			wakeAt(at, roundBegan.wall, now)
+		}
+	}
+	for _, seg := range u.store.Segments() {
+		repreparable := seg.State == journal.StatePrepared && seg.Backend == u.name && !reprepareBlocked(seg)
+		for lane, dest := range seg.Destinations {
+			if dest.State == journal.StatePrepared {
+				hold := u.policy.Held(roundBegan.wall, lane).Until
+				if afterPoll && dest.BatchID == "" && (dest.Transport.Policy == u.prepPolicy || repreparable) && !hold.After(now) {
+					return 0
+				}
+				wakeAt(hold, roundBegan.wall, now)
+			}
+		}
+	}
+	return delay
+}
+
+// drainPending counts only work that can progress before the deadline.
+// Terminal and parked entries may retain their source, so a closed file
+// alone does not mean it needs delivery. Timestamps compare by instant:
+// journal JSON does not preserve a time.Time's location or monotonic data.
+func (u *Uploader) drainPending(deadline time.Time) (bool, error) {
+	type identity struct {
+		name          string
+		size, modTime int64
+	}
+	known := make(map[identity]journal.State)
+	for _, seg := range u.store.Segments() {
+		known[identity{seg.Name, seg.Size, seg.ModTime.UnixNano()}] = seg.State
+		switch seg.State {
+		case journal.StateDone, journal.StateQuarantined, journal.StateDiscovered, journal.StatePreparing:
+			continue
+		case journal.StatePrepared, journal.StateSubmitting:
+			// Reprepare operates on the whole segment and waits for every
+			// unfinished destination to leave its batch. Count those batches
+			// below, but not stale work that cannot bypass them.
+			blocked := reprepareBlocked(seg)
+			for lane, dest := range seg.Destinations {
+				if dest.State == journal.StateConfirmed {
+					continue
+				}
+				if dest.BatchID == "" && dest.Transport.Policy != u.prepPolicy && blocked {
+					continue
+				}
+				if b, ok := u.store.Batch(dest.BatchID); ok {
+					if b.State == journal.StateStranded || (b.State == journal.StateRetryWait && !b.NextRetryAt.Before(deadline)) {
+						continue
+					}
+					// Holds block submission, not confirmation of a saved job.
+					if b.Receipt != nil {
+						if b.Receipt.Backend == u.name {
+							return true, nil
+						}
+						continue
+					}
+				}
+				if !u.policy.Held(time.Now(), lane).Until.Before(deadline) {
+					continue
+				}
+				return true, nil
+			}
+		default:
+			return true, nil
+		}
+	}
+	scan, err := segment.ScanFamilies(u.cfg.SourceDir, u.families())
+	if err != nil {
+		return true, err
+	}
+	for _, item := range scan.Closed {
+		switch known[identity{filepath.Base(item.Path), item.Size, item.ModTime.UnixNano()}] {
+		case "", journal.StateDiscovered, journal.StatePreparing:
+			// Intake stops at the first file it cannot prepare. A breaker
+			// may resume within the budget; a disk pause has no timer. Work
+			// that can free space was counted above, so check current room.
+			if u.policy.Breaker().ResumeAt().Sub(u.now()) >= time.Until(deadline) {
+				return false, nil
+			}
+			decision, err := u.allowPrepare(item.Size)
+			return decision.Allowed || err != nil, err
+		}
+	}
+	return false, nil
 }
 
 // stillness tracks how long the active segments have stayed unchanged

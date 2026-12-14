@@ -13,7 +13,19 @@ ICMS API-key feature flag. The stack orders API Keys before ICMS.
 
 ## Issue an ICMS key
 
-An operator with permission to create API keys can call the API Keys service.
+With `nvcf-cli`, generate a key for the ICMS audience with the
+`cluster_listing` scope. The CLI saves it and uses it for `cluster list`:
+
+```bash
+nvcf-cli api-key generate --for icms
+nvcf-cli cluster list
+```
+
+Pass `--scopes` with `--for icms` for other ICMS scopes. Set
+`api_keys_icms_service_id` if the ICMS audience is not `icms-api`.
+
+An operator with permission to create API keys can also call the API Keys
+service directly.
 Authenticate as for other self-managed API Keys operations and supply the
 same issuer and owner headers used for the key's issuing service. For a key
 issued by ICMS, set `Key-Issuer-Id` to `icms-api` and include that audience in
@@ -51,19 +63,20 @@ outage window. It defaults to `60m`.
 ## Permissions
 
 ICMS maps policy scopes to `apikey:<scope>` authorities. Controllers check
-the matching authority. Existing service-level validation also applies to
-API-key callers. ICMS does not impose new API-key-only account or resource
-checks on these routes.
+the matching authority. Account cluster-management routes also require the
+path account to match the key's evaluated `ncaId`. Existing service-level
+validation also applies to API-key callers. Other routes retain their existing
+account and resource behavior.
 
-| ICMS operation | Scopes | Existing identity behavior |
+| ICMS operation | Scopes | Identity behavior |
 | --- | --- | --- |
 | Account GPU, region, cluster name, attribute, and instance-type queries | Matching `gpu_listing`, `regions_listing`, `clusters_listing`, `attributes_listing`, or `instance_types` | Uses the path account |
 | Account availability and GPU usage | `gpu-usage` or `spot-gpu-usage` | Uses the path account and optional deployment |
 | Cluster-group listing | `cluster_listing` | Uses the path account |
-| Create a cluster | `cluster-management` | Uses the path account |
-| List clusters | `read:cluster-management` or `cluster-management` | Uses the path account |
-| Read a cluster | `read:cluster-management` or `cluster-management` | Uses the path account and cluster |
-| Update or delete a cluster | `cluster-management` | Uses the path account and cluster |
+| Create a cluster | `cluster-management` | Requires the path account to match the key's `ncaId` |
+| List clusters and versions | `read:cluster-management` or `cluster-management` | Requires the path account to match the key's `ncaId` |
+| Read a cluster | `read:cluster-management` or `cluster-management` | Requires the path account to match the key's `ncaId` |
+| Update or delete a cluster | `cluster-management` | Requires the path account to match the key's `ncaId` |
 | Create an instance request | `instance-request` | Customer is the key's `ownerId` |
 | Read or terminate instances under a workload | `instance-request` | Uses the path account and workload |
 | Terminate one instance by ID | `instance-request` | Uses the path account and instance |

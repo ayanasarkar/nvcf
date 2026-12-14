@@ -327,6 +327,12 @@ their values from authenticated function metadata and the request.
 | `x-max-wait-ms` | Optional routing wait limit in milliseconds from request arrival, capped at 60000. It can expire before global buckets open. |
 | `x-stargate-max-wait-ms` | Optional proxy retry budget in milliseconds. |
 
+The LLM API Gateway removes client copies of `x-input-tokens`,
+`x-token-estimate`, `x-cache-affinity-key`, `x-request-slo-ms`,
+`x-max-wait-ms`, and every `x-stargate-*` header. It always sets its own token
+estimate, and its own affinity key when the request has a session. It does not
+set the three optional headers above.
+
 An explicit `x-max-wait-ms` shorter than the configured affinity wait can end
 routing with HTTP `503` before global buckets become eligible. Set the
 affinity wait within the latency budget for the workload.

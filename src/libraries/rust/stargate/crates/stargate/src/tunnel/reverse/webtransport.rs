@@ -23,6 +23,7 @@ use stargate_protocol::tunnel_contract::{
     HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, WEBTRANSPORT_TUNNEL_PATH,
 };
 
+use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::QuicHttpProxy;
 
@@ -36,6 +37,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
     proxy: &QuicHttpProxy,
     state: &StargateState,
     task_tracker: &TaskTracker,
+    metrics: &StargateMetrics,
 ) -> Result<()> {
     let mut h3_connection = h3::server::builder()
         .enable_webtransport(true)
@@ -133,6 +135,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
         registration,
         connection,
         ReverseConnectionCleanupKind::WebTransport,
+        metrics,
     );
 
     Ok(())

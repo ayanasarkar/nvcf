@@ -19,25 +19,13 @@ import { Button, Panel, StatusMessage } from "@nvidia/foundations-react-core";
 import { AlertTriangleIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { AsyncBoundary } from "~/components/AsyncBoundary";
-import { StatPanelSkeleton } from "~/components/StatPanel/StatPanelSkeleton";
+import { StatPanelSkeleton } from "~/components/StatPanel/StatPanel";
 
-interface StatPanelBoundaryProps {
-	slotHeading: string;
-	slotIcon: ReactNode;
-	skeletonCount: number;
-	children: ReactNode;
-}
-
-export function StatPanelBoundary({
-	slotHeading,
-	slotIcon,
-	skeletonCount,
-	children,
-}: StatPanelBoundaryProps) {
+export function StatPanelBoundary({ children }: { children: ReactNode }) {
 	return (
 		<AsyncBoundary
 			errorFallback={({ resetErrorBoundary }) => (
-				<Panel elevation="high" slotHeading={slotHeading} slotIcon={slotIcon}>
+				<Panel>
 					<StatusMessage
 						size="small"
 						slotFooter={
@@ -50,13 +38,7 @@ export function StatPanelBoundary({
 					/>
 				</Panel>
 			)}
-			fallback={
-				<StatPanelSkeleton
-					count={skeletonCount}
-					slotHeading={slotHeading}
-					slotIcon={slotIcon}
-				/>
-			}
+			fallback={<StatPanelSkeleton />}
 		>
 			{children}
 		</AsyncBoundary>

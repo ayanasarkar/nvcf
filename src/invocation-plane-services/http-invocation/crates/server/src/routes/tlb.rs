@@ -90,6 +90,20 @@ pub fn split_hostname(hostname: &str) -> Option<(Option<FunctionId>, Option<Func
     None
 }
 
+/// URI authority wins over `Host` (RFC 9112/9113); `Forwarded`/`X-Forwarded-Host` are never read.
+pub fn request_hostname<B>(request: &http::Request<B>) -> Option<&str> {
+    request
+        .uri()
+        .authority()
+        .map(|authority| authority.host())
+        .or_else(|| {
+            request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|host| host.to_str().ok())
+        })
+}
+
 pub fn function_id_headers(
     headers: &HeaderMap<HeaderValue>,
 ) -> Option<(Option<FunctionId>, Option<FunctionVersionId>)> {
@@ -159,5 +173,51 @@ mod test {
             split_hostname(&hostname),
             Some((Some(expected_func_id), Some(expected_version_id)))
         );
+    }
+
+    #[test]
+    fn test_request_hostname_prefers_uri_authority() {
+        let request = http::Request::builder()
+            .uri("https://authority.example.com/path")
+            .header(http::header::HOST, "host.example.com:443")
+            .header("x-forwarded-host", "xfh.example.com")
+            .header(http::header::FORWARDED, "host=forwarded.example.com")
+            .body(())
+            .unwrap();
+        assert_eq!(request_hostname(&request), Some("authority.example.com"));
+    }
+
+    #[test]
+    fn test_request_hostname_falls_back_to_host_header() {
+        let request = http::Request::builder()
+            .uri("/path")
+            .header(http::header::HOST, "host.example.com:443")
+            .header("x-forwarded-host", "xfh.example.com")
+            .header(http::header::FORWARDED, "host=forwarded.example.com")
+            .body(())
+            .unwrap();
+        assert_eq!(request_hostname(&request), Some("host.example.com:443"));
+    }
+
+    #[test]
+    fn test_request_hostname_strips_authority_userinfo_and_port() {
+        let request = http::Request::builder()
+            .uri("https://user@authority.example.com:8443/path")
+            .header("x-forwarded-host", "xfh.example.com")
+            .header(http::header::FORWARDED, "host=forwarded.example.com")
+            .body(())
+            .unwrap();
+        assert_eq!(request_hostname(&request), Some("authority.example.com"));
+    }
+
+    #[test]
+    fn test_request_hostname_none() {
+        let request = http::Request::builder()
+            .uri("/path")
+            .header("x-forwarded-host", "xfh.example.com")
+            .header(http::header::FORWARDED, "host=forwarded.example.com")
+            .body(())
+            .unwrap();
+        assert_eq!(request_hostname(&request), None);
     }
 }

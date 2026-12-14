@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example values for CRI-O nodes, such as GB300 nodes whose
+# /var/lib/containers is a volume of its own. Only the runtime paths change:
+# every nvsnap data directory derives from agent.dataRoot, on the kubelet
+# volume, whatever the runtime (docs/operate/INSTALL.md, "Node data paths").
+# scripts/test-helm-chart.sh renders this file and fails if a data path lands
+# outside /var/lib/kubelet.
+agent:
+  # Checked against the nodes' disks first (INSTALL.md, Node data paths).
+  dataRoot: /var/lib/kubelet/nvsnap
+  runtime: crio
+  hostPaths:
+    containerdSock: /run/crio/crio.sock
+    containerdStorage: /var/lib/containers/storage
+  # The node model cache serves models between nodes, so it needs the
+  # agent API token in required mode.
+  auth:
+    enabled: true
+    mode: required
+  nodeModelCache:
+    enabled: true

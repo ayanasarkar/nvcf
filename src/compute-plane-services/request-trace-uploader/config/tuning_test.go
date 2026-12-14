@@ -17,6 +17,9 @@ func TestTuningSettingsDefaultToTodaysValues(t *testing.T) {
 	if cfg.Batch != (BatchPolicy{}) {
 		t.Fatalf("batch = %+v, want no batch setting, so the defaults of 16 segments and 1 GiB lowered to the backend's limits apply", cfg.Batch)
 	}
+	if cfg.LaneConcurrency != 1 {
+		t.Fatalf("lane concurrency = %d, want serial default", cfg.LaneConcurrency)
+	}
 	wantFaults := FaultPolicy{
 		CreatesPerMinute:     30,
 		CreateBurst:          1,
@@ -29,6 +32,18 @@ func TestTuningSettingsDefaultToTodaysValues(t *testing.T) {
 	}
 	if cfg.Faults != wantFaults {
 		t.Fatalf("faults = %+v, want %+v; an unset resend count is nil so the fault handling default applies", cfg.Faults, wantFaults)
+	}
+}
+
+func TestLaneConcurrencyRejectsInvalidSettings(t *testing.T) {
+	const name = "REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY"
+	for _, value := range []string{"0", "-1", "17", "1.5", "auto"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := LoadStrict(mapLookup(requiredEnv(map[string]string{name: value})), nil)
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("error = %v, want invalid concurrency rejected by name", err)
+			}
+		})
 	}
 }
 
@@ -47,6 +62,9 @@ func TestTuningSettingsApply(t *testing.T) {
 		got  func(Config) any
 		want any
 	}{
+		{"lane concurrency", map[string]string{EnvLaneConcurrency: " 2 "}, func(c Config) any { return c.LaneConcurrency }, 2},
+		{"lane concurrency lowest", map[string]string{EnvLaneConcurrency: "1"}, func(c Config) any { return c.LaneConcurrency }, 1},
+		{"lane concurrency highest", map[string]string{EnvLaneConcurrency: "16"}, func(c Config) any { return c.LaneConcurrency }, 16},
 		{"creates per minute", map[string]string{EnvCreatesPerMinute: " 120 "}, func(c Config) any { return c.Faults.CreatesPerMinute }, 120},
 		{"creates per minute lowest", map[string]string{EnvCreatesPerMinute: "1"}, func(c Config) any { return c.Faults.CreatesPerMinute }, 1},
 		{"creates per minute highest", map[string]string{EnvCreatesPerMinute: "600"}, func(c Config) any { return c.Faults.CreatesPerMinute }, 600},

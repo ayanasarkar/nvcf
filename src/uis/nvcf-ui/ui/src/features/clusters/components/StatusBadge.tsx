@@ -24,17 +24,17 @@ import {
 	CircleMinus,
 	CirclePause,
 	CircleX,
+	type LucideIcon,
 	OctagonX,
 	Trash2,
 } from "lucide-react";
-import type { ComponentType } from "react";
 import type { GetClusterResponse } from "~/generated/model/getClusterResponse";
 import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 import { toTitleCase } from "~/utils/formatters";
 
 type StatusConfig = {
 	color: BadgeProps["color"];
-	icon: ComponentType<{ size?: number }>;
+	icon: LucideIcon;
 	label?: string;
 };
 

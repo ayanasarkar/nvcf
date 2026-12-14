@@ -34,9 +34,10 @@ import (
 func batchingFake() *backendtest.Fake {
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	return fake
 }
@@ -465,10 +466,11 @@ func TestASplitMemberOverTheBatchLimitIsQuarantined(t *testing.T) {
 	}
 
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
-		MaxBatchBytes:   1,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
+		MaxBatchBytes:          1,
 	})
 	second := newUploader(t, spool, fake, service.Options{}, nil)
 	for range 6 {
@@ -528,7 +530,7 @@ func TestANotExportedSegmentFinishesOnlyAfterItsTransportDeletesAreSynced(t *tes
 	}
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
+	fake.SetCapabilities(backend.Capabilities{ConcurrentDestinations: true, AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
 	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}, {Status: backend.StatusSucceeded}}})
 	first := newUploader(t, spool, fake, service.Options{}, nil)
 	passUntil(t, first, func() bool { return fake.SubmitCalls() == 1 })

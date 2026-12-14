@@ -17,7 +17,12 @@
 
 import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 
-/** Statuses SIS and ICMS emit. `PAUSED`, `DELETED`, and `FAILED` are in the spec but never sent. */
+/**
+ * Statuses SIS and ICMS emit, least to most severe. The order sets the Status
+ * filter options and the topology's severity (region color, section order),
+ * so place a new status by severity. `PAUSED`, `DELETED`, and `FAILED` are in
+ * the spec but never sent.
+ */
 export const clusterStatuses = [
 	GetClusterResponseStatus.READY,
 	GetClusterResponseStatus.CORDON,

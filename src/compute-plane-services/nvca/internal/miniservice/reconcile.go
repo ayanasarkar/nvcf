@@ -58,6 +58,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -1297,10 +1298,96 @@ func findWellKnownObjects(objs []client.Object) (
 	return
 }
 
+// utilsPodStopSlack is how long cleanup waits past a deleted utils pod's
+// deletion deadline before it removes the chart anyway. It covers the
+// kubelet's final update, so only a pod on an unresponsive node uses it all.
+const utilsPodStopSlack = 15 * time.Second
+
+// stopUtilsPodBeforeChart deletes a function's utils pod and reports whether
+// cleanup must wait before it removes the chart. The utils pod runs the worker
+// that sends requests to the chart: Pylon for an LLM function, worker-utils
+// otherwise. On SIGTERM the worker stops taking requests and drains the ones in
+// flight, which only completes while the chart still serves. The wait ends
+// when the pod is gone or the kubelet deletes it with a zero grace period, which
+// it does once every container has exited. It also ends utilsPodStopSlack after
+// the pod's deletion timestamp, which Kubernetes sets to the end of the pod's
+// grace period. A non-transient error ends the wait too: the namespace deletion
+// still removes the pod, and the order must never block cleanup.
+func (r *Reconciler) stopUtilsPodBeforeChart(ctx context.Context,
+	ms *v1alpha1.MiniService,
+) (res reconcile.Result, stopping bool) {
+	log := logf.FromContext(ctx)
+
+	utilsPod := &corev1.Pod{}
+	utilsPodKey := client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}
+	switch err := r.Client.Get(ctx, utilsPodKey, utilsPod); {
+	case err == nil:
+	case apierrors.IsNotFound(err):
+		return reconcile.Result{}, false
+	case k8sutil.IsTransientK8sError(err):
+		log.V(1).Info("Transient error getting utils pod for cleanup, will retry", "error", err)
+		return reconcile.Result{Requeue: true}, true
+	default:
+		log.Error(err, "Failed to get utils pod for cleanup, removing the chart without waiting")
+		return reconcile.Result{}, false
+	}
+
+	requeueAfter := utilsPodStopSlack
+	if utilsPod.DeletionTimestamp == nil {
+		switch err := r.Client.Delete(ctx, utilsPod); {
+		case err == nil:
+		case apierrors.IsNotFound(err):
+			return reconcile.Result{}, false
+		case k8sutil.IsTransientK8sError(err):
+			log.V(1).Info("Transient error deleting utils pod for cleanup, will retry", "error", err)
+			return reconcile.Result{Requeue: true}, true
+		default:
+			log.Error(err, "Failed to delete utils pod for cleanup, removing the chart without waiting")
+			return reconcile.Result{}, false
+		}
+		log.Info("Stopping the utils pod before removing the chart", "pod", utilsPod.Name)
+		gracePeriod := int64(corev1.DefaultTerminationGracePeriodSeconds)
+		if utilsPod.Spec.TerminationGracePeriodSeconds != nil {
+			gracePeriod = *utilsPod.Spec.TerminationGracePeriodSeconds
+		}
+		// The pod's update event normally starts the next reconcile sooner.
+		requeueAfter += time.Duration(gracePeriod) * time.Second
+	} else if ptr.Deref(utilsPod.DeletionGracePeriodSeconds, -1) == 0 {
+		log.V(1).Info("Utils pod stopped, removing the chart", "pod", utilsPod.Name)
+		return reconcile.Result{}, false
+	} else {
+		deadline := utilsPod.DeletionTimestamp.Add(utilsPodStopSlack)
+		if requeueAfter = deadline.Sub(r.now()); requeueAfter <= 0 {
+			log.Info("Utils pod did not stop by its deadline, removing the chart",
+				"pod", utilsPod.Name, "deadline", deadline)
+			return reconcile.Result{}, false
+		}
+		log.V(1).Info("Waiting for the utils pod to stop before removing the chart",
+			"pod", utilsPod.Name, "deadline", deadline)
+	}
+
+	meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+		Type:   v1alpha1.MiniServiceConditionCleanupSuccessful,
+		Status: metav1.ConditionFalse,
+		Reason: "SomeObjectsPendingDeletion",
+		Message: fmt.Sprintf("Objects: %q",
+			fmt.Sprintf("%s, %s;", r.getObjectGVKOrUnknown(ctx, utilsPod).String(), utilsPod.Name)),
+	})
+	return reconcile.Result{RequeueAfter: requeueAfter}, true
+}
+
 func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 	ms *v1alpha1.MiniService,
 ) (reconcile.Result, error) {
 	log := logf.FromContext(ctx)
+
+	// A function's utils pod runs the worker that sends requests to the chart,
+	// so it stops and drains before the chart is removed.
+	if !isTaskObject(ms) {
+		if res, stopping := r.stopUtilsPodBeforeChart(ctx, ms); stopping {
+			return res, nil
+		}
+	}
 
 	// Task pods may need to be deleted forcefully if the utils pod is not found or has exited non-zero.
 	var taskPodsToDelete []*corev1.Pod

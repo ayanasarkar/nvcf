@@ -113,7 +113,8 @@ func (s *backlogSubmits) settled() (<-chan struct{}, bool, uint64) {
 // fills up from what intake prepares, so a backlog is sent while it is
 // prepared instead of after. A batch that is not full waits for the end of
 // the pass, as before. The caller holds the intake lock; submits take the
-// submit lock, so they never run beside another submit.
+// submit lock for each round, which joins all destination uploads before
+// another round or maintenance can begin.
 func (u *Uploader) intakeSubmitting(ctx context.Context) error {
 	s := newBacklogSubmits()
 	u.backlog.Store(s)

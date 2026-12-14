@@ -72,7 +72,7 @@ row.
 | `ActiveFilters` | One chip per filtered column, plus Clear filters. |
 | `ItemCount` | `N <label>`, or `N of M <label>` while filters or search narrow the rows. M is the active group's rows. `pluralLabel` overrides the plural. |
 | `ColumnVisibility` | Show and hide columns. |
-| `Content` | The table, or `renderContent` for a custom layout (cards). Takes `emptyMessage`, `noResultsMessage`, and `noColumnsMessage`. |
+| `Content` | The table, or `renderContent` for a custom layout (cards, a graph). `renderContent` gets `rows` and `data`, each row's `original`, which keeps its reference until the rows change. Takes `emptyMessage`, `noResultsMessage`, and `noColumnsMessage`. |
 | `Pagination` | Page controls. `pageSizeOptions` sets the sizes. |
 | `Skeleton`, `SkeletonToolbar`, `SkeletonContent` | Loading placeholders for a route's `pendingComponent`. |
 

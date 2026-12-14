@@ -15,10 +15,16 @@
  * limitations under the License.
  */
 
-import { Button, Popover, Text } from "@nvidia/foundations-react-core";
+import {
+	Button,
+	KeyValueGroup,
+	Popover,
+	Stack,
+} from "@nvidia/foundations-react-core";
 import clsx from "clsx";
 import { Info } from "lucide-react";
 import type { ReactNode } from "react";
+import { NotProvided } from "~/components/NotProvided";
 
 export type DetailListItem = {
 	label: string;
@@ -28,70 +34,60 @@ export type DetailListItem = {
 
 type DetailListProps = {
 	className?: string;
-	items: (DetailListItem | false)[];
+	items: DetailListItem[];
 };
 
 function renderValue(value: ReactNode) {
-	if (value === null || value === undefined)
-		return <Text kind="body/regular/md">—</Text>;
+	if (value === null || value === undefined || value === "") {
+		return <NotProvided />;
+	}
 	if (Array.isArray(value)) {
 		const items = value.filter(
 			(v): v is string | number =>
 				typeof v === "string" || typeof v === "number",
 		);
-		if (items.length === 0) return <Text kind="body/regular/md">—</Text>;
+		if (items.length === 0) return <NotProvided />;
 		return (
-			<div className="flex flex-col gap-1.5">
+			<Stack gap="1.5">
 				{items.map((item) => (
-					<Text className="break-all" key={item} kind="body/regular/md">
-						{item}
-					</Text>
+					<span key={item}>{item}</span>
 				))}
-			</div>
-		);
-	}
-	if (typeof value === "string" || typeof value === "number") {
-		return (
-			<Text className="break-all" kind="body/regular/md">
-				{value}
-			</Text>
+			</Stack>
 		);
 	}
 	return value;
 }
 
-export function DetailList({ className, items }: DetailListProps) {
-	const resolved = items.filter((item): item is DetailListItem =>
-		Boolean(item),
-	);
+function renderLabel({ label, tooltip }: DetailListItem) {
+	if (!tooltip) return label;
 	return (
-		<div
+		<>
+			{label}
+			<Popover slotContent={tooltip}>
+				<Button
+					aria-label={`More information about ${label}`}
+					kind="tertiary"
+					size="tiny"
+				>
+					<Info size="1em" />
+				</Button>
+			</Popover>
+		</>
+	);
+}
+
+export function DetailList({ className, items }: DetailListProps) {
+	return (
+		<KeyValueGroup
 			className={clsx(
-				"grid grid-cols-1 sm:grid-cols-[165px_minmax(0,1fr)] sm:items-baseline gap-y-4 sm:gap-x-4",
+				"[&>.nv-key-value-group-item--orientation-horizontal]:gap-x-4",
 				className,
 			)}
-		>
-			{resolved.map(({ label, value, tooltip }) => (
-				<div className="flex flex-col gap-1 sm:contents" key={label}>
-					<div className="flex items-center gap-1">
-						<Text className="text-secondary" kind="label/semibold/sm">
-							{label}
-						</Text>
-						{tooltip && (
-							<Popover slotContent={tooltip}>
-								<Button
-									aria-label={`More information about ${label}`}
-									kind="tertiary"
-									size="tiny"
-								>
-									<Info size="1em" />
-								</Button>
-							</Popover>
-						)}
-					</div>
-					<div className="min-w-0">{renderValue(value)}</div>
-				</div>
-			))}
-		</div>
+			items={items.map((item) => ({
+				id: item.label,
+				slotLabel: renderLabel(item),
+				slotValue: renderValue(item.value),
+			}))}
+		/>
 	);
 }

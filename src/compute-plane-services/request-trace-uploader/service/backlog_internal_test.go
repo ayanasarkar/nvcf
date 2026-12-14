@@ -44,9 +44,10 @@ func TestIntakeAtTheBoundAsksForARoundOnlyForAnUnseenSegment(t *testing.T) {
 func TestAFullOnlyRoundNeverClosesALaneByAge(t *testing.T) {
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   4,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          4,
 	})
 	u := newInternalUploader(t, uploadertest.NewSpool(t, config.DefaultSegmentPrefix), fake)
 	batcher, err := u.fullBatcher()

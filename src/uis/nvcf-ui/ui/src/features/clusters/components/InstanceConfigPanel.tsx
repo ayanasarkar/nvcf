@@ -76,6 +76,7 @@ export function InstanceConfigPanel({
 					{instanceItems.length > 0 && (
 						<Tabs
 							className="w-full"
+							contentPadding="none"
 							defaultValue={instanceTypes[0].name}
 							items={instanceItems}
 							kind="secondary"
@@ -87,7 +88,7 @@ export function InstanceConfigPanel({
 	});
 
 	return (
-		<Panel elevation="high" slotHeading="Instance Configuration">
+		<Panel slotHeading="Instance Configuration">
 			{gpuItems.length === 0 ? (
 				<StatusMessage
 					slotHeading="No Instance Configuration Yet"
@@ -96,7 +97,9 @@ export function InstanceConfigPanel({
 				/>
 			) : (
 				<Tabs
+					attributes={{ TabsList: { className: "mb-4" } }}
 					className="w-full overflow-hidden"
+					contentPadding="none"
 					defaultValue={gpus[0].name}
 					items={gpuItems}
 				/>

@@ -711,7 +711,7 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {
-		if got := c.groupRecaptures(ctx, tc.data); got != tc.want {
+		if got, err := c.groupRecaptures(ctx, tc.data, ""); err != nil || got != tc.want {
 			t.Errorf("%s: recaptures = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -725,7 +725,7 @@ func TestGroupRecaptures_UnreadableNamespaceKeepsTheRecord(t *testing.T) {
 	})
 	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
 	data := map[string]string{"state": criuGroupStateVerifying, "captures": "1", "sourceNamespace": "fn"}
-	if c.groupRecaptures(context.Background(), data) {
+	if again, _ := c.groupRecaptures(context.Background(), data, ""); again {
 		t.Error("a namespace the agent cannot read must not release the record")
 	}
 }
@@ -882,5 +882,279 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	}
 	if !recordRestored(cm.Data, "c0", "u/c") || cm.Data[groupNodeRefusalsKey] != "" || cm.Data[groupLastNodeRefusalAtKey] != "" {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
+	}
+}
+
+// unschedulable is a placeholder the scheduler found no room for.
+func unschedulable(p *corev1.Pod) {
+	p.Spec.NodeName = ""
+	p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}
+}
+
+// A wait that ran out because a placeholder could not be scheduled (the
+// cluster has no room) says nothing about the capture: it is a node
+// refusal, held off for a while, never a stall that retires the record for
+// good. Three capacity-starved restores on a full cluster used to leave a
+// complete capture unusable, silently.
+func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	pending := stsRank("kimi-1", "1", "2", "sts-a", false)
+	pending.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&pending)
+	cause := placeholderWaitError([]corev1.Pod{pending}, leader, "k1", errors.New("rank 1 of 2 is not ready"))
+	if !errors.Is(cause, errPlaceholdersUnschedulable) || !strings.Contains(cause.Error(), "fn/kimi-1") {
+		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/kimi-1", cause)
+	}
+	for range 3 {
+		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "3" {
+		t.Errorf("record = stalls %q node refusals %q, want no stall and 3 refusals", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey])
+	}
+	// Held off for criuGroupNodeRefusalHold, then usable again.
+	if _, ok := parseCRIUGroup("k1", cm.Data); ok {
+		t.Error("usable right after 3 refusals")
+	}
+	cm.Data[groupLastNodeRefusalAtKey] = time.Now().Add(-criuGroupNodeRefusalHold - time.Minute).UTC().Format(time.RFC3339)
+	if _, ok := parseCRIUGroup("k1", cm.Data); !ok {
+		t.Error("not usable again after the hold")
+	}
+}
+
+// Placeholders that are scheduled but not running yet (pulling, init) are
+// the capture's to answer for: still a stall. So is an unschedulable
+// placeholder of another instance of the same configuration (same key):
+// it says nothing about this instance's wait.
+func TestPlaceholderWaitError_OnlyThisInstanceUnschedulableIsARefusal(t *testing.T) {
+	leader := stsRank("kimi-0", "0", "2", "sts-a", true)
+	leader.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow := stsRank("kimi-1", "1", "2", "sts-a", false)
+	slow.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow.Spec.NodeName = "n1"
+	slow.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+	otherKey := stsRank("x-1", "1", "2", "sts-a", false)
+	otherKey.Annotations[webhook.CRIUGroupAnnotation] = "other"
+	unschedulable(&otherKey)
+	otherInstance := stsRank("kimi-b-1", "1", "2", "sts-b", false)
+	otherInstance.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&otherInstance)
+	cause := placeholderWaitError([]corev1.Pod{slow, otherKey, otherInstance}, &leader, "k1", errors.New("rank 1 of 2 is not ready"))
+	if errors.Is(cause, errPlaceholdersUnschedulable) {
+		t.Errorf("cause %v counted as a refusal", cause)
+	}
+}
+
+// The wiring: restoreGroup's placeholder wait, run out with a rank of the
+// instance unschedulable, records a node refusal; run out with only
+// another instance's placeholder unschedulable, a stall.
+func TestRestoreGroup_PlaceholderWaitClassifiesUnschedulable(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	groupPlaceholderWait, groupPlaceholderPoll = 50*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name        string
+		ownerOfRank types.UID // the owner of the unschedulable rank 1
+		wantRefusal bool
+	}{
+		{"this instance's rank unschedulable", "sts-a", true},
+		{"only another instance's placeholder unschedulable", "sts-c", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+					if tc.ownerOfRank != "sts-a" {
+						// Not scheduled, not (yet) unschedulable: still waiting.
+						p.Status.Conditions = nil
+					}
+				}
+				if _, err := kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				}
+			}
+			if tc.ownerOfRank != "sts-a" {
+				other := stsRank("kimi-c-1", "1", "2", tc.ownerOfRank, false)
+				other.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+				other.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+				other.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+				other.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				unschedulable(&other)
+				if _, err := kc.CoreV1().Pods("fn").Create(ctx, &other, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
+	}
+}
+
+// The wait is classified from the namespace as it is when the wait runs
+// out, never from an older listing: with the listing of the last poll
+// failed, a placeholder unschedulable earlier but scheduled since (pulling,
+// init) is a stall, and one still unschedulable a node refusal. With no
+// listing to be had at all, a stall. An agent stopping while the fresh
+// listing is pending records nothing and deletes nothing: the next agent
+// drives the restore.
+func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name          string
+		scheduled     bool // kimi-1 is scheduled once listed unschedulable
+		failedListing int  // listings from the second on that fail
+		stop          bool // the agent stops during the fresh listing
+		wantRefusal   bool
+	}{
+		{"scheduled since the older listing", true, 1, false, false},
+		{"still unschedulable", false, 1, false, true},
+		{"no listing to be had", false, 2, false, false},
+		{"the agent stops during the fresh listing", false, 2, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader, rank *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+				}
+				p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				} else {
+					rank = p
+				}
+			}
+			// The wait runs out at the second listing, whatever the time
+			// the first poll took: the pods of the namespace are listed
+			// once, then (failing) at the poll the wait runs out on. The
+			// reactor runs on restoreGroup's goroutine.
+			groupPlaceholderWait, groupPlaceholderPoll = time.Hour, time.Millisecond
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			var lists int // the listings of the instance's namespace
+			kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != "fn" {
+					return false, nil, nil // the agents' pods
+				}
+				lists++
+				if lists < 2 || lists > 1+tc.failedListing {
+					return false, nil, nil
+				}
+				if lists == 2 {
+					groupPlaceholderWait = 0
+				}
+				if lists == 3 && tc.stop {
+					cancel()
+				}
+				if lists == 2 && tc.scheduled {
+					p := rank.DeepCopy()
+					p.Spec.NodeName = "node-kimi-1"
+					p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+					if err := kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), p, "fn"); err != nil {
+						t.Error(err)
+					}
+				}
+				return true, nil, errors.New("the API server is unavailable")
+			})
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if !tc.stop && rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			// The first listing, the failing ones, then the fresh one (or
+			// the cleanup's); a stopping agent lists no further.
+			want := 2 + tc.failedListing
+			if tc.stop {
+				want--
+			}
+			if lists < want || tc.stop && lists != want {
+				t.Fatalf("pods listed %d times: the wait ran out before the failing listing", lists)
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.stop {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "" {
+					t.Errorf("record = %v, want nothing recorded by a stopping agent", cm.Data)
+				}
+				if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+					t.Errorf("placeholder kimi-1 gone after the agent stopped: %v", err)
+				}
+				return
+			}
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
+	}
+}
+
+// A record found but not used says why, once.
+func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
+	c, kc, _ := groupFixture(t)
+	var logs bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&logs)
+	c.a.log = l
+	setRecord(t, kc, map[string]string{"stalls": strconv.Itoa(criuGroupMaxStalls), "lastStall": "placeholders not running"})
+	for range 2 {
+		if _, ok := c.a.lookupCRIUGroup(context.Background(), "k1"); ok {
+			t.Fatal("a stalled record was used")
+		}
+	}
+	if n := strings.Count(logs.String(), "CRIU group restore: the capture is not used"); n != 1 {
+		t.Errorf("logged %d times, want once:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "stalled") {
+		t.Errorf("no reason:\n%s", logs.String())
 	}
 }

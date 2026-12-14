@@ -264,8 +264,8 @@ func (s *Store) detachOrphansLocked() (int, error) {
 
 // resetBatchLocked ends a batch of a backend that is no longer linked and
 // sends its members back to Discovered. A Stranded batch is ended too: the
-// state machine never resubmits it, but its backend can no longer read it,
-// so uploading again under the running backend is the only way forward.
+// old backend can no longer read it, so its normal release policy cannot
+// make progress. Uploading again under the running backend is the way forward.
 // A member that a pollable batch still holds, such as the other destination
 // of a dual write, is only detached from this batch, so a job that may land
 // is never uploaded again while it is polled. The next Recover after that

@@ -40,7 +40,8 @@ kubectl create namespace nvsnap-system
 kubectl create secret docker-registry nvsnap-pull-secret --namespace=nvsnap-system \
   --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password='<NGC_API_KEY>'
 helm dependency build deploy/helm/nvsnap
-helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system --set agent.image.tag=<release>
+helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system --set agent.image.tag=<release> \
+  --set agent.dataRoot=<directory on the nodes>   # docs/operate/INSTALL.md, Node data paths
 kubectl -n nvsnap-system rollout status ds/nvsnap-agent
 ```
 

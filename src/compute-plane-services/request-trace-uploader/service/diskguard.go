@@ -441,6 +441,9 @@ func (u *Uploader) giveUp(id string) error {
 		if syncErr != nil && !errors.Is(syncErr, journalfs.ErrNotSynced) {
 			return syncErr
 		}
+		u.stateMu.Lock()
+		delete(u.solo, id)
+		u.stateMu.Unlock()
 		for _, lane := range lanes {
 			u.metrics.Add(telemetry.SegmentsGivenUp, 1, telemetry.Labels{"destination": lane})
 			slog.Warn("held destination gave up a segment to free the spool", "segment", seg.Index, "destination", lane)

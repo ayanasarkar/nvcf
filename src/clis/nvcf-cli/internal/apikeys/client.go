@@ -37,6 +37,10 @@ import (
 // retry the delete under a different issuer).
 var ErrKeyNotFound = errors.New("api key not found")
 
+// ErrServiceNotRegistered is returned by ListAPIKeys when the service rejects
+// the issuer as unregistered, as a stack that predates that issuer does.
+var ErrServiceNotRegistered = errors.New("api key issuer service not registered")
+
 // Client provides API Keys service operations via direct HTTP calls
 type Client struct {
 	config     *Config
@@ -90,6 +94,10 @@ var defaultEventLedgerScopes = []string{
 	"fnds:getEvents",
 }
 
+var defaultICMSScopes = []string{
+	"cluster_listing",
+}
+
 // DefaultScopes returns the scopes used when an NVCF function API key is
 // generated without an explicit --scopes value.
 func DefaultScopes() []string {
@@ -106,6 +114,12 @@ func DefaultNVCTScopes() []string {
 // API key is generated without an explicit --scopes value.
 func DefaultEventLedgerScopes() []string {
 	return append([]string(nil), defaultEventLedgerScopes...)
+}
+
+// DefaultICMSScopes returns the scopes used when an ICMS API key is generated
+// without an explicit --scopes value.
+func DefaultICMSScopes() []string {
+	return append([]string(nil), defaultICMSScopes...)
 }
 
 // NewClient creates a new API Keys service client
@@ -145,8 +159,18 @@ func (t *hostHeaderTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return t.base.RoundTrip(req)
 }
 
-// GenerateAPIKey creates a new API key via direct HTTP call
+// GenerateAPIKey creates a new API key and returns its value.
 func (c *Client) GenerateAPIKey(ctx context.Context, description string, expiresAt time.Time, customScopes []string) (string, error) {
+	key, err := c.CreateAPIKey(ctx, description, expiresAt, customScopes)
+	if err != nil {
+		return "", err
+	}
+	return key.Value, nil
+}
+
+// CreateAPIKey creates a new API key via direct HTTP call and returns its ID
+// and value. The ID is empty when the service does not return one.
+func (c *Client) CreateAPIKey(ctx context.Context, description string, expiresAt time.Time, customScopes []string) (*APIKey, error) {
 	if c.config.Debug {
 		logging.Debug("Generating API key via direct HTTPS call to: %s", c.config.ServiceURL)
 	}
@@ -196,7 +220,7 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal API key payload: %w", err)
+		return nil, fmt.Errorf("failed to marshal API key payload: %w", err)
 	}
 
 	if c.config.Debug {
@@ -206,7 +230,7 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 	// Create HTTP request
 	req, err := http.NewRequestWithContext(ctx, "POST", c.config.ServiceURL+"/v1/keys", bytes.NewReader(payloadJSON))
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	// Set headers
@@ -232,41 +256,42 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 	// Make the request
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("API key generation request failed: %w", err)
+		return nil, fmt.Errorf("API key generation request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	// Read response body
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed to read response: %w", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	if c.config.Debug {
+		// The response body holds the new key, so only the status is logged.
 		logging.Debug("API key generation response status: %d", resp.StatusCode)
-		logging.Debug("API key generation response: %s", string(body))
 	}
 
 	// Check status code
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}
 
 	// Parse the response
 	var response map[string]interface{}
 	if err := json.Unmarshal(trimAttachWarnings(body), &response); err != nil {
-		return "", fmt.Errorf("failed to parse API key response: %w", err)
+		return nil, fmt.Errorf("failed to parse API key response: %w", err)
 	}
 
 	value, ok := response["value"].(string)
 	if !ok || value == "" {
-		return "", fmt.Errorf("API key value not found in response")
+		return nil, fmt.Errorf("API key value not found in response")
 	}
+	id, _ := response["id"].(string)
 
 	if c.config.Debug {
 		logging.Debug("Successfully generated API key - Length: %d", len(value))
 	}
-	return value, nil
+	return &APIKey{ID: id, Value: value}, nil
 }
 
 func trimAttachWarnings(body []byte) []byte {
@@ -345,6 +370,9 @@ func (c *Client) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	}
 
 	// Check status code
+	if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "Caller service not registered") {
+		return nil, fmt.Errorf("%w: API error %d: %s", ErrServiceNotRegistered, resp.StatusCode, string(body))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}

@@ -259,6 +259,12 @@ func seedCmd(args []string) {
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
 		*from = ""
 	}
+	if *from != "" && *links != "" && !compileCachesOnly(*links) {
+		// A cachedir capture from when the cachedir was the pod's HOME:
+		// it may hold credentials.
+		fmt.Printf("nvsnap: %s is not of the compile caches only; the engine starts without it\n", *label)
+		*from = ""
+	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
 		if err := copyTree(*from, *to, *keepOwners); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
@@ -278,6 +284,19 @@ func seedCmd(args []string) {
 		_ = os.WriteFile(filepath.Join(*to, *index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
 	}
 	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
+}
+
+// compileCachesOnly reports a cachedir capture manifest written once
+// captures held the compile caches only (format "compile-caches").
+func compileCachesOnly(manifest string) bool {
+	b, err := os.ReadFile(manifest) //nolint:gosec // the init container's own read-only mount
+	if err != nil {
+		return false
+	}
+	var m struct {
+		Format string `json:"format"`
+	}
+	return json.Unmarshal(b, &m) == nil && m.Format == "compile-caches"
 }
 
 // makeLinks makes the symbolic links manifest lists under dir: each path,
@@ -412,8 +431,9 @@ func copyFile(src, dst string, info fs.FileInfo) error {
 	return os.Chtimes(dst, info.ModTime(), info.ModTime())
 }
 
-// openToAll gives every user read and write on the tree, and search on
-// directories and files already executable by someone (chmod -R a+rwX).
+// openToAll gives every user read on the tree, read, write and search on
+// its directories, and execute on files already executable by someone;
+// a file stays writable only by its owner.
 func openToAll(root string) {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.Type()&fs.ModeSymlink != 0 {
@@ -423,8 +443,12 @@ func openToAll(root string) {
 		if err != nil {
 			return nil
 		}
-		m := info.Mode().Perm() | 0o666
-		if d.IsDir() || info.Mode().Perm()&0o111 != 0 {
+		// Readable by any user, never writable by others: a directory is
+		// opened so the engine can add and replace entries in it.
+		m := info.Mode().Perm()&^0o022 | 0o444
+		if d.IsDir() {
+			m |= 0o777
+		} else if info.Mode().Perm()&0o111 != 0 {
 			m |= 0o111
 		}
 		_ = os.Chmod(p, m)

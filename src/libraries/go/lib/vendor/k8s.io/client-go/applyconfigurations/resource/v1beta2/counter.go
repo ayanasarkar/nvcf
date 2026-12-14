@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -27,7 +24,10 @@ import (
 
 // CounterApplyConfiguration represents a declarative configuration of the Counter type for use
 // with apply.
+//
+// Counter describes a quantity associated with a device.
 type CounterApplyConfiguration struct {
+	// Value defines how much of a certain device counter is available.
 	Value *resource.Quantity `json:"value,omitempty"`
 }
 

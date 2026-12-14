@@ -813,3 +813,11 @@ func TestRailsHostNICMode(t *testing.T) {
 		t.Error("claim mode without a claim template validated")
 	}
 }
+
+// The checkpoint directory is on the kubelet volume, where the kubelet
+// evicts pods below 10% free; a copy must stop well before that line.
+func TestRailsKeepFreeDefaultAboveEvictionLine(t *testing.T) {
+	if got := (RailsConfig{}).keepFreePercent(); got < 20 {
+		t.Fatalf("default keep-free %d%%, want at least 20%% (kubelet nodefs eviction at 10%%)", got)
+	}
+}

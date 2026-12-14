@@ -281,7 +281,8 @@ public class XAccountFunctionDeploymentController {
 
         var deploymentEntity =
                 functionDeploymentLookupService.getFunctionDeploymentEntityOrThrow(deploymentId);
-        return functionDeploymentFacade.updateGpuSpecification(deploymentEntity,
+        return functionDeploymentFacade.updateGpuSpecification(ncaId,
+                                                               deploymentEntity,
                                                                gpuSpecId,
                                                                updateGpuSpecRequest,
                                                                httpServletRequest,

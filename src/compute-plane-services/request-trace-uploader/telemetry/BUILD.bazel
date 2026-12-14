@@ -21,6 +21,7 @@ alias(
 go_test(
     name = "telemetry_test",
     srcs = [
+        "auto_release_test.go",
         "buckets_test.go",
         "export_path_test.go",
         "imports_test.go",

@@ -22,7 +22,15 @@ allowBuilds:
   protobufjs: true
 
 # orval 8.x pins @scalar/json-magic ^0.16.1, and json-magic 0.16.1 pins
-# undici 7.30.1 exactly. Raise that copy to the 7.30.2 security release.
-# Remove this when orval depends on a json-magic release that allows it.
+# undici 7.30.1 exactly. Raise that copy to the 7.30.5 security release.
+# @scalar/openapi-parser pins json-magic 0.24.0, which allows undici
+# ^8.13.1. Hold that copy at the 8.14.1 security release or later.
+# Remove these when orval and openapi-parser depend on json-magic releases
+# that require fixed undici versions.
+# execa 9.x (from orval) allows cross-spawn ^7.0.6. Raise any copy below
+# 7.1.1 to the 7.1.2 release, which fixes Windows argument escaping.
+# Remove this when execa requires cross-spawn 7.1.1 or later.
 overrides:
-  "@scalar/json-magic@0.16.1>undici": 7.30.2
+  "@scalar/json-magic@0.16.1>undici": 7.30.5
+  "@scalar/json-magic@0.24.0>undici": ^8.14.1
+  "cross-spawn@<7.1.1": 7.1.2

@@ -23,43 +23,19 @@ reval-service binary and carry notices or source obligations that are
 reproduced here.
 
 ------------------------------------------------------------------------
-github.com/moby/spdystream v0.5.1
-License: Apache License 2.0; the spdy/ directory is BSD 3-Clause
-https://github.com/moby/spdystream
-
-  SpdyStream
-  Copyright 2014-2021 Docker Inc.
-
-  This product includes software developed at
-  Docker Inc. (https://www.docker.com/).
-
-  SPDY implementation (spdy/)
-
-  The spdy directory contains code derived from the Go project
-  (golang.org/x/net).
-
-  Copyright 2009-2013 The Go Authors.
-  Licensed under the BSD 3-Clause License.
-
-  Modifications Copyright 2014-2021 Docker Inc.
-
-  The BSD license text and Go patent grant are included in
-  spdy/LICENSE and spdy/PATENTS of the module.
-
-------------------------------------------------------------------------
-github.com/cyphar/filepath-securejoin v0.5.1
+github.com/cyphar/filepath-securejoin v0.7.0
 License: BSD-3-Clause AND MPL-2.0
 https://github.com/cyphar/filepath-securejoin
 
-  Each file states its own license; see COPYING.md in the module. The
-  pathrs-lite/ subtree and deprecated_linux.go are licensed under the
-  Mozilla Public License 2.0 (MPL-2.0). The other files are BSD-3-Clause.
+  Each file states its own license; see COPYING.md in the module. Most of
+  the pathrs-lite/ subtree is licensed under the Mozilla Public License
+  2.0 (MPL-2.0). The other files are BSD-3-Clause.
 
   Copyright (C) 2014-2015 Docker Inc & Go Authors.
   Copyright (C) 2017-2025 SUSE LLC.
   Copyright (C) 2024-2025 Aleksa Sarai.
 
   Source Code Form of the MPL-2.0 files:
-    https://github.com/cyphar/filepath-securejoin/tree/v0.5.1
-    https://proxy.golang.org/github.com/cyphar/filepath-securejoin/@v/v0.5.1.zip
+    https://github.com/cyphar/filepath-securejoin/tree/v0.7.0
+    https://proxy.golang.org/github.com/cyphar/filepath-securejoin/@v/v0.7.0.zip
   MPL-2.0 license text: https://www.mozilla.org/en-US/MPL/2.0/

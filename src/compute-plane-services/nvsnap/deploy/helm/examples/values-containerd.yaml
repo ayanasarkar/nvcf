@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example values for containerd nodes. The runtime paths are the chart
+# defaults, spelled out; every nvsnap data directory derives from
+# agent.dataRoot, on the kubelet volume, whatever the runtime
+# (docs/operate/INSTALL.md, "Node data paths"). scripts/test-helm-chart.sh
+# renders this file and fails if a data path lands outside /var/lib/kubelet.
+agent:
+  # Checked against the nodes' disks first (INSTALL.md, Node data paths).
+  dataRoot: /var/lib/kubelet/nvsnap
+  runtime: containerd
+  hostPaths:
+    containerdSock: /run/containerd/containerd.sock
+    containerdStorage: /var/lib/containerd
+  modelVolume:
+    enabled: true

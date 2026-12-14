@@ -186,8 +186,9 @@ window.
 Fallback input throughput counts only uncached prompt tokens when usage reports
 `cached_tokens` (Chat `prompt_tokens_details` or Responses
 `input_tokens_details`), and total prompt tokens otherwise. Chat Completions
-usage is available only when the client sets `stream_options.include_usage=true`
-or the deployment sets `--force-chat-completions-include-usage`. vLLM reports
+usage is available only when the request sets `stream_options.include_usage=true`
+or the deployment sets `--force-chat-completions-include-usage`. The LLM API
+gateway sets it on every chat request. vLLM reports
 Chat cached tokens only when started with `--enable-prompt-tokens-details`;
 vLLM Responses usage and Dynamo vLLM workers report them by default. Engines
 that report cached tokens may omit Chat details on a cache miss, so once a model

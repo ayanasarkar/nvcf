@@ -259,25 +259,25 @@ gopkg.in/yaml.v3
   Homepage: https://github.com/go-yaml/yaml
 
 k8s.io/api
-  Version:  v0.36.0
+  Version:  v0.36.7
   License:  Apache-2.0
   Homepage: https://github.com/kubernetes/api
   Notice:   Copyright 2014 The Kubernetes Authors.
 
 k8s.io/apimachinery
-  Version:  v0.36.0
+  Version:  v0.36.7
   License:  Apache-2.0
   Homepage: https://github.com/kubernetes/apimachinery
   Notice:   Copyright 2014 The Kubernetes Authors.
 
 k8s.io/apiextensions-apiserver
-  Version:  v0.36.0
+  Version:  v0.36.7
   License:  Apache-2.0
   Homepage: https://github.com/kubernetes/apiextensions-apiserver
   Notice:   Copyright 2017 The Kubernetes Authors.
 
 k8s.io/client-go
-  Version:  v0.36.0
+  Version:  v0.36.7
   License:  Apache-2.0
   Homepage: https://github.com/kubernetes/client-go
   Notice:   Copyright 2014 The Kubernetes Authors.
@@ -315,7 +315,7 @@ sigs.k8s.io/randfill
   Homepage: https://github.com/kubernetes-sigs/randfill
 
 sigs.k8s.io/structured-merge-diff/v6
-  Version:  v6.3.2
+  Version:  v6.3.3
   License:  Apache-2.0
   Homepage: https://github.com/kubernetes-sigs/structured-merge-diff
 

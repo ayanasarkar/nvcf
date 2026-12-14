@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# promtool unit tests of prometheus-rules.yaml (run files/test-rules.sh).
-# Counter series start at 0, as the agent exports them (first_sight.go).
+# promtool unit tests of prometheus-rules.yaml and prometheus-rules-health.yaml
+# (run files/test-rules.sh). Counter series start at 0, as the agent exports
+# them (first_sight.go; health.go seeds the health series at start).
 rule_files:
 - prometheus-rules.yaml
+- prometheus-rules-health.yaml
 evaluation_interval: 1m
 tests:
 - name: a failed restore fires, with its reason; a restored one does not
@@ -291,4 +293,366 @@ tests:
   alert_rule_test:
   - eval_time: 4m
     alertname: NvsnapRestoreFailed
+    exp_alerts: []
+
+# Health alerts (prometheus-rules-health.yaml). Each fires on its real
+# condition, the missing-data ones on missing data, and each stays quiet
+# when healthy.
+- name: a harm event fires with its kind; the seeded zeros do not
+  interval: 1m
+  input_series:
+  - series: nvsnap_harm_events_total{job="nvsnap-agent",pod="nvsnap-agent-a",kind="source_replaced"}
+    values: 0 0 1x80
+  - series: nvsnap_harm_events_total{job="nvsnap-agent",pod="nvsnap-agent-a",kind="hold_expired"}
+    values: 0x82
+  - series: nvsnap_harm_events_total{job="nvsnap-agent",pod="nvsnap-agent-a",kind="gpushare_failed"}
+    values: 0x82
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: NvsnapHarm
+    exp_alerts: []
+  - eval_time: 4m
+    alertname: NvsnapHarm
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+        kind: source_replaced
+      exp_annotations:
+        summary: 'NvSnap hurt a workload in the last hour: source_replaced.'
+        description: 'gpushare_failed: a pod never started under the GPU library and its configuration now starts without it. source_replaced: a failed capture left its running instance unusable and its pods were replaced, cold. hold_expired: a pod was held out of service for a capture until the hold limit.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapharm
+  - eval_time: 80m
+    alertname: NvsnapHarm
+    exp_alerts: []
+- name: agents scraped without the harm counter fire NvsnapHarmMetricMissing
+  interval: 1m
+  input_series:
+  - series: up{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 1x30
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: NvsnapHarmMetricMissing
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: NvsnapHarmMetricMissing
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'NvSnap agents are scraped but none exports nvsnap_harm_events_total.'
+        description: 'The agents run a bundle that predates the harm counter, or its export is broken: NvsnapHarm cannot fire meanwhile.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapharmmetricmissing
+- name: agents that export the harm counter, or no agent up at all, keep NvsnapHarmMetricMissing quiet
+  interval: 1m
+  input_series:
+  - series: up{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 1x30
+  - series: nvsnap_harm_events_total{job="nvsnap-agent",pod="nvsnap-agent-a",kind="hold_expired"}
+    values: 0x30
+  - series: up{job="nvsnap-agent",pod="nvsnap-agent-b"}
+    values: 0x30
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapHarmMetricMissing
+    exp_alerts: []
+- name: no agent up keeps NvsnapHarmMetricMissing quiet (NvsnapAgentMetricsMissing fires)
+  interval: 1m
+  input_series:
+  - series: up{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 0x30
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapHarmMetricMissing
+    exp_alerts: []
+- name: cold pods with no capture_outcomes series at all fire NvsnapNoCapture24h
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: cold pods with refusals and failures only fire NvsnapNoCapture24h
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="refused",reason="mptcp",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="failed",reason="criu",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="gpushare-failed",reason="gpushare",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: cold pods with cachedir captures only fire NvsnapNoCapture24h
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="cachedir",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: a CRIU capture, captured or verified, keeps NvsnapNoCapture24h quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0 1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="refused",reason="mptcp",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+- name: a verified CRIU capture keeps NvsnapNoCapture24h quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="verified",reason="",gpu="GB300",ranks="1"}
+    values: 0 0 1x200
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+- name: no cold pods keeps NvsnapNoCapture24h quiet, even with no captures
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0x200
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+- name: a CRIU capture series flat for 24 hours fires NvsnapNoCapture24h, cachedir captures and refusals notwithstanding
+  interval: 10m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x160
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0 1x160
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="cachedir",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0+1x160
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="refused",reason="mptcp",gpu="GB300",ranks="1"}
+    values: 0+1x160
+  alert_rule_test:
+  - eval_time: 10h
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+  - eval_time: 26h
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: a CRIU capture series with one sample, gone stale, does not keep NvsnapNoCapture24h quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-b",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: '1'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: an inventory leader without nvsnap_group_records fires NvsnapRecordsMissing
+  interval: 1m
+  input_series:
+  - series: nvsnap_inventory_leader{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 1x30
+  - series: nvsnap_inventory_leader{job="nvsnap-agent",pod="nvsnap-agent-b"}
+    values: 0x30
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: NvsnapRecordsMissing
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: NvsnapRecordsMissing
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'The NvSnap inventory leader exports no capture-record counts.'
+        description: 'An agent holds the inventory Lease but has not exported nvsnap_group_records for 15 minutes: its scans of the capture records fail, or its bundle predates the series.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnaprecordsmissing
+- name: a leader exporting nvsnap_group_records, or no leader at all, keeps NvsnapRecordsMissing quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_inventory_leader{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 1x30
+  - series: nvsnap_group_records{job="nvsnap-agent",pod="nvsnap-agent-a",state="complete"}
+    values: 0x30
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapRecordsMissing
+    exp_alerts: []
+- name: no inventory leader keeps NvsnapRecordsMissing quiet (NvsnapInventoryStale fires)
+  interval: 1m
+  input_series:
+  - series: nvsnap_inventory_leader{job="nvsnap-agent",pod="nvsnap-agent-a"}
+    values: 0x30
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapRecordsMissing
+    exp_alerts: []
+- name: a tenth of holds released at the limit fires NvsnapHoldLong
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="60"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3600"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3960"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="4200"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="7200"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="+Inf"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="60"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="3600"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="3960"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="4200"}
+    values: 0+1x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="7200"}
+    values: 0+1x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="+Inf"}
+    values: 0+1x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'The p99 NvSnap capture hold over 6 hours is 1h 9m 36s, past the 66-minute limit.'
+        description: 'Warm pods are being held out of service for captures until the hold limit releases them, rather than by a capture or a decision.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapholdlong
+- name: holds that end by a capture or a decision keep NvsnapHoldLong quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="captured",le="60"}
+    values: 0+5x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="captured",le="3600"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="captured",le="4200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="captured",le="7200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="captured",le="+Inf"}
+    values: 0+10x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
+    exp_alerts: []
+- name: no holds at all (the seeded zeros, or no series) keep NvsnapHoldLong quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="3600"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="4200"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="+Inf"}
+    values: 0x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
+    exp_alerts: []
+- name: a CRIU capture counted by an agent that then restarted keeps NvsnapNoCapture24h quiet
+  interval: 10m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-b",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x100
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0 1 1 1 1 1 _x94
+  alert_rule_test:
+  - eval_time: 8h
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+- name: holds that all end just under the limit keep NvsnapHoldLong quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3600"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3960"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="4200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="7200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="+Inf"}
+    values: 0+10x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
+    exp_alerts: []
+# Why the hold histogram has its own buckets past 3600: with the shared
+# buckets the quantile stops at 3600 and NvsnapHoldLong could never fire.
+- name: with buckets ending at 3600, the same expired holds could not fire NvsnapHoldLong
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3600"}
+    values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="+Inf"}
+    values: 0+10x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
     exp_alerts: []

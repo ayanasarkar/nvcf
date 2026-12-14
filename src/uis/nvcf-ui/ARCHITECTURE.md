@@ -194,6 +194,22 @@ Pages own data and orchestration. Everything below them renders.
 - State lives as locally as it can. There is no global store; TanStack Query
   owns server state.
 
+## Graphs
+
+Graphs use React Flow (`@xyflow/react`). A feature renders `<ReactFlow>`
+directly. `ui/src/components/Topology/` holds only shared helpers with their
+own logic, such as `TopologyControls`.
+
+- Theme React Flow through its `--xy-*` variables, mapped to KUI tokens in
+  `ui/src/styles.css`. Style one node or edge through its `className` or
+  `style`.
+- Define `nodeTypes` and `edgeTypes` at module scope.
+- Keep `nodes` and `edges` stable between renders. Derive them in `useMemo`
+  from inputs that keep their reference. A new array makes React Flow process
+  every node again, which can undo the initial fit.
+- `fitView` fits the first set of nodes only. To fit again when the set
+  changes, remount the graph with a `key`.
+
 ## Mocking
 
 The MSW baseline is a seeded in-memory store in `ui/src/mocks/store/`, not the

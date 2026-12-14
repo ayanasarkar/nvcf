@@ -23,9 +23,15 @@ type umbrellaPreparation struct {
 
 func runUmbrella(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: docs-version-sync umbrella <prepare|check|bundle|verify-bundle|manifest|publish|docs-prepare|docs-revise|docs-mode|docs-stage> [flags]")
+		return fmt.Errorf("usage: docs-version-sync umbrella <prepare|check|bundle|verify-bundle|manifest|publish|artifacts|availability|docs-prepare|docs-revise|docs-mode|docs-stage> [flags]")
 	}
 	command := args[0]
+	if command == "artifacts" {
+		return umbrellaArtifactsCommand(args[1:], os.Stdout)
+	}
+	if command == "availability" {
+		return umbrellaAvailabilityCommand(args[1:], defaultUmbrellaAvailabilityRuntime(), os.Stdout)
+	}
 	if command == "docs-mode" {
 		return runDocsMode(args[1:])
 	}

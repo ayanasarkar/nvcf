@@ -1268,6 +1268,13 @@ events:
 	err = tracker.Update(corev1.SchemeGroupVersion.WithResource("namespaces"), ns, "")
 	require.NoError(t, err)
 
+	// The first pass stops the utils pod, which the fake client removes at once.
+	gotRes, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Positive(t, gotRes.RequeueAfter)
+	err = r.Client.Get(ctx, client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}, &corev1.Pod{})
+	require.True(t, apierrors.IsNotFound(err))
+
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, gotRes)

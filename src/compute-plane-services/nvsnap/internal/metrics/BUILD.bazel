@@ -4,6 +4,7 @@ go_library(
     name = "metrics",
     srcs = [
         "first_sight.go",
+        "health.go",
         "identity.go",
         "lifecycle.go",
         "metrics.go",
@@ -21,11 +22,15 @@ go_test(
     name = "metrics_test",
     srcs = [
         "first_sight_test.go",
+        "health_test.go",
         "lifecycle_test.go",
         "main_test.go",
         "register_test.go",
     ],
     data = ["//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/templates/agent-servicemonitor.yaml"],
     embed = [":metrics"],
-    deps = ["@com_github_prometheus_client_golang//prometheus"],
+    deps = [
+        "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_prometheus_client_model//go",
+    ],
 )

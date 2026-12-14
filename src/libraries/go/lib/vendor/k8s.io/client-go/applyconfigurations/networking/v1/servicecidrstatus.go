@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -27,7 +24,11 @@ import (
 
 // ServiceCIDRStatusApplyConfiguration represents a declarative configuration of the ServiceCIDRStatus type for use
 // with apply.
+//
+// ServiceCIDRStatus describes the current state of the ServiceCIDR.
 type ServiceCIDRStatusApplyConfiguration struct {
+	// conditions holds an array of metav1.Condition that describe the state of the ServiceCIDR.
+	// Current service state
 	Conditions []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
 

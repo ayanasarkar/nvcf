@@ -582,11 +582,12 @@ func TestCreateResponseStreamsNativeResponsesThroughProxy(t *testing.T) {
 	if got := call.Header.Get("X-Model"); got != "company-name/model-name" {
 		t.Fatalf("X-Model = %q, want company-name/model-name", got)
 	}
-	if got := call.Header.Get("X-Input-Tokens"); got == "" {
-		t.Fatal("X-Input-Tokens header is empty")
+	if call.InputTokens <= 0 {
+		t.Fatalf("proxy InputTokens = %d, want > 0", call.InputTokens)
 	}
-	if got := call.Header.Get("X-Token-Estimate"); got == "" {
-		t.Fatal("X-Token-Estimate header is empty")
+	// The request sets no max_output_tokens, so the output reserve is 1.
+	if call.TokenEstimate != call.InputTokens+1 {
+		t.Fatalf("proxy TokenEstimate = %d, want InputTokens %d + 1", call.TokenEstimate, call.InputTokens)
 	}
 
 	var outbound map[string]any
@@ -801,6 +802,8 @@ func (s *stubResponsesProvider) Proxy(
 		call.Path = request.Path
 		call.RawQuery = request.RawQuery
 		call.Header = request.Header.Clone()
+		call.InputTokens = request.InputTokens
+		call.TokenEstimate = request.TokenEstimate
 	}
 
 	s.mu.Lock()
@@ -986,6 +989,9 @@ type stubProxyCall struct {
 	RawQuery string
 	Header   http.Header
 	Body     []byte
+
+	InputTokens   int
+	TokenEstimate int
 }
 
 func TestCreateResponseForwardsNamespaceCustomToolsAndContentOutputUnchanged(t *testing.T) {

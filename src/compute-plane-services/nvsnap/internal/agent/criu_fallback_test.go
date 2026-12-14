@@ -34,7 +34,7 @@ func fallbackAgent(t *testing.T, objs ...corev1.ConfigMap) (*Agent, *fake.Client
 	if err := os.WriteFile(filepath.Join(a.bundleRoot(), "current-bundle"), []byte(fbBundle+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn"}})
+	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "fn-uid"}})
 	for i := range objs {
 		objs[i].Namespace = a.criuFailedNamespace()
 		if _, err := cs.CoreV1().ConfigMaps(objs[i].Namespace).Create(context.Background(), &objs[i], metav1.CreateOptions{}); err != nil {
@@ -127,7 +127,7 @@ func TestCRIUFallbackReason(t *testing.T) {
 		"verifying":                             {map[string]string{"state": "verifying", "sourceNamespace": "fn"}, fbBundle, ""},
 		"library failed, no captures left, new": {map[string]string{"state": "gpushare-failed", "captures": "3", groupAgentBundleKey: "old"}, fbBundle, "gpushare-failed"},
 	} {
-		if got := criuFallbackReason(c.d, now, c.bundle); got != c.want {
+		if got := criuFallbackReason(c.d, now, c.bundle, ""); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
@@ -220,7 +220,7 @@ func TestClearGPUShare(t *testing.T) {
 	// Created by the mark: what is left is a configuration CRIU does not
 	// capture under this bundle, with the library.
 	d = map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle}
-	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle) != "failed" {
+	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle, "") != "failed" {
 		t.Fatalf("clear a record the mark made: %v", d)
 	}
 	if markGPUShare(d, fbBundle, "exit 1", time.Now()) {
@@ -309,7 +309,7 @@ func TestCRIUFallbackFor(t *testing.T) {
 	for _, r := range []corev1.ConfigMap{
 		record(criuGroupConfigMapName(own), map[string]string{"state": "alias", "alias": "inst"}),
 		record(criuGroupConfigMapName("inst"), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
-		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "rank.1": "capturing"}),
+		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "rank.1": "capturing"}),
 	} {
 		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(context.Background(), &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -367,7 +367,7 @@ func TestClaimCachedirRank(t *testing.T) {
 func cacheTree(t *testing.T) string {
 	t.Helper()
 	src := t.TempDir()
-	for p, body := range map[string]string{"cache/triton/k.so": "kernel", "cache/inductor/a.py": "code", "model/blobs/b1": "weights"} {
+	for p, body := range map[string]string{"cache/.triton/cache/k.so": "kernel", "cache/torchinductor/a.py": "code", "model/blobs/b1": "weights"} {
 		if err := os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -375,13 +375,10 @@ func cacheTree(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(src, "cache", "empty"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "cache", "torchinductor", "empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(src, "model", "snapshots"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../blobs/b1", filepath.Join(src, "model", "snapshots", "w")); err != nil {
+	if err := os.Symlink("a.py", filepath.Join(src, "cache", "torchinductor", "w")); err != nil {
 		t.Fatal(err)
 	}
 	return src
@@ -393,15 +390,16 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	man, err := a.writeCachedirCapture(src, id)
+	man, err := a.writeCachedirCapture(src, id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
-	if len(man.Files) != 3 || man.Bytes != int64(len("kernel")+len("code")+len("weights")) || man.Links["model/snapshots/w"] != "../blobs/b1" {
+	// Only the compile caches: the model is not captured.
+	if len(man.Files) != 2 || man.Bytes != int64(len("kernel")+len("code")) || man.Links["cache/torchinductor/w"] != "a.py" {
 		t.Fatalf("manifest %+v", man)
 	}
-	if st, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", "triton", "k.so")); err != nil || st.Mode().Perm() != 0o640 {
+	if st, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".triton", "cache", "k.so")); err != nil || st.Mode().Perm() != 0o640 {
 		t.Fatalf("copy: %v %v", st, err)
 	}
 	if !localCheckpointComplete(a.config.CheckpointDir, id) {
@@ -430,15 +428,15 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	// Links live in the manifest only, never in the directory the peers
 	// serve; the seed makes them in the pod.
 	for _, d := range []string{dir, fetched} {
-		if _, err := os.Lstat(filepath.Join(d, webhook.FallbackCaptureTree, "model", "snapshots", "w")); err == nil {
+		if _, err := os.Lstat(filepath.Join(d, webhook.FallbackCaptureTree, "cache", "torchinductor", "w")); err == nil {
 			t.Errorf("a link was made in %s", d)
 		}
 	}
-	if st, err := os.Stat(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "empty")); err != nil || !st.IsDir() {
+	if st, err := os.Stat(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "torchinductor", "empty")); err != nil || !st.IsDir() {
 		t.Fatal("empty directory not made")
 	}
 	// A truncated file fails the check.
-	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "inductor", "a.py"), []byte("c"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "torchinductor", "a.py"), []byte("c"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := completeCachedirCapture(fetched); err == nil {
@@ -471,14 +469,17 @@ func TestCachedirCaptureDoesNotFollowLinks(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("host"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(secret, filepath.Join(src, "steal")); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "cache", "torchinductor"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0))
+	if err := os.Symlink(secret, filepath.Join(src, "cache", "torchinductor", "steal")); err != nil {
+		t.Fatal(err)
+	}
+	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(man.Files) != 0 || man.Links["steal"] != secret {
+	if len(man.Files) != 0 || man.Links["cache/torchinductor/steal"] != secret {
 		t.Fatalf("manifest %+v", man)
 	}
 }
@@ -502,6 +503,7 @@ func TestCaptureFallbackRank(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	servePod(t, a, pod)
 	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
 	}
@@ -640,8 +642,10 @@ func TestConfigurationRefusal(t *testing.T) {
 }
 
 // A refusal of every capture is recorded as a failed capture of the
-// current bundle: the configuration falls back, is not claimed again
-// under this bundle, and a new bundle tries CRIU again.
+// current bundle that spent no attempt: the configuration falls back in
+// the refused namespace, is not claimed again there under this bundle,
+// and a new bundle tries CRIU again (preflight_refusal_test.go: a later
+// deployment does too).
 func TestRecordRefusal(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
@@ -649,19 +653,21 @@ func TestRecordRefusal(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 	leader := ready(enginePod(0))
 	refuse := func(why string) {
-		c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, why, log)
+		if err := c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, "fn-uid", why, log); err != nil {
+			t.Fatal(err)
+		}
 	}
 	refuse("preflight: engine-0: MPTCP")
 	d := getRecord(t, a, criuGroupConfigMapName(key))
-	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "1" || d[groupAgentBundleKey] != fbBundle {
+	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "0" || d[groupAgentBundleKey] != fbBundle {
 		t.Fatalf("record %v", d)
 	}
-	if got := criuFallbackReason(d, time.Now(), fbBundle); got != criuGroupStateFailed {
+	if got := criuFallbackReason(d, time.Now(), fbBundle, "fn-uid"); got != criuGroupStateFailed {
 		t.Errorf("fallback reason %q, want failed", got)
 	}
 	// Under this bundle the record is not claimed again.
 	refuse("preflight: again")
-	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "1" {
+	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "0" {
 		t.Errorf("refusal recorded twice under one bundle: %v", again)
 	}
 	// A new bundle may try CRIU again: the record is claimed for it.
@@ -677,7 +683,9 @@ func TestRecordRefusalLeavesAnotherCapture(t *testing.T) {
 	a2, _ := fallbackAgent(t, record(criuGroupConfigMapName(key), map[string]string{
 		"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle}))
 	c := &criuAutoRestorer{a: a2}
-	c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "preflight: x", logrus.NewEntry(logrus.New()))
+	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", "preflight: x", logrus.NewEntry(logrus.New())); err != nil {
+		t.Errorf("another agent's capture taken for an error: %v", err)
+	}
 	if d := getRecord(t, a2, criuGroupConfigMapName(key)); d["state"] != criuGroupStateCapturing {
 		t.Errorf("another agent's capture was overwritten: %v", d)
 	}
@@ -692,7 +700,9 @@ func TestRecordRefusalWithCompanionFallsBack(t *testing.T) {
 	scope := fnScope(t, a)
 	uris := []string{"cache://cfg", "cache://kv"}
 	key := criuGroupKey(instanceConfigURIOf(uris), scope)
-	c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil {
+		t.Fatal(err)
+	}
 	if d := getRecord(t, a, criuGroupConfigMapName(key)); d["state"] != criuGroupStateFailed {
 		t.Fatalf("instance record %v", d)
 	}

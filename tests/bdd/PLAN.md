@@ -173,6 +173,7 @@ original order. Repeated options and empty values are preserved.
 | `When I successfully create function {string} from Helm chart {string} with CLI options:` | Runs `function create --name <name> --helm-chart <chart>` followed by the option rows. |
 | `When I successfully deploy the function selected by NVCF CLI with options:` | Runs `function deploy create` followed by the option rows. Function selection remains owned by CLI state. |
 | `When I successfully generate an Event Ledger API key with CLI options:` | Runs `api-key generate --for event-ledger` followed by the option rows and suppresses secret-bearing stdout. The CLI saves and later uses its own Event Ledger key. |
+| `When I successfully generate an ICMS API key with CLI options:` | Runs `api-key generate --for icms` followed by the option rows and suppresses secret-bearing stdout. The CLI saves its ICMS key and uses it for `cluster list`. |
 | `When I successfully initialize the NVCF CLI` | Runs `init` for the selected config and suppresses stdout, which prints the admin token. The CLI saves the token in its own state. |
 | `When I successfully generate a function API key with CLI options:` | Runs `api-key generate --for function` followed by the option rows and suppresses secret-bearing stdout. |
 | `When I successfully invoke the function selected by NVCF CLI over HTTP with timeout {string} seconds and poll duration {string} seconds:` (JSON docstring) | Runs `function invoke` with the exact request body, timeout, and poll duration. |

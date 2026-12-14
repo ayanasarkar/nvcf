@@ -12,5 +12,5 @@ if command -v promtool >/dev/null 2>&1; then
 else
   run() { docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool "$PROMETHEUS_IMAGE" "$@"; }
 fi
-run check rules prometheus-rules.yaml
+run check rules prometheus-rules.yaml prometheus-rules-health.yaml
 run test rules prometheus-rules.test.yaml

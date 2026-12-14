@@ -285,25 +285,57 @@ func TestTranslateContainerNonLLMKeepsDefaultShutdown(t *testing.T) {
 	assert.Equal(t, 120*time.Second, gracePeriod(t, pod))
 }
 
-func TestTranslateHelmChartLLMWorkerHasNoDrainTimeout(t *testing.T) {
-	msg := newHelmFunctionMessage()
-	msg.Details.FunctionType = FunctionTypeLLM
-	msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(map[string]string{
-		common.UtilsImageEnv:                "utils:latest",
-		common.InitImageEnv:                 "init:latest",
-		"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
-		"INFERENCE_PORT":                    "8080",
-		"HELM_CHART_INFERENCE_SERVICE_NAME": "inference-svc",
-		"NVCF_WORKER_TOKEN":                 "worker-token",
-		"NVCF_FQDN_GRPC":                    "grpc.example.com",
-		"FUNCTION_ID":                       "function-id",
-		"FUNCTION_VERSION_ID":               "function-version-id",
-		"NCA_ID":                            "nca-id",
-	})
+// NVCA removes a Helm function's chart only after the utils pod is gone. Pylon
+// in the utils pod therefore gets the container function's drain, the pod a
+// grace period that outlasts it, and the BYOO sidecars, which ship the chart's
+// telemetry, the same pause.
+func TestTranslateHelmChartLLMShutdownFollowsStopPause(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		configured                   time.Duration
+		wantPause, wantDrain, wantGP time.Duration
+	}{
+		{name: "default", configured: 0, wantPause: 60 * time.Second, wantDrain: 55 * time.Second, wantGP: 120 * time.Second},
+		{name: "longer pause raises the grace period", configured: 90 * time.Second,
+			wantPause: 90 * time.Second, wantDrain: 85 * time.Second, wantGP: 150 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := newHelmFunctionMessage()
+			msg.Details.FunctionType = FunctionTypeLLM
+			msg.LaunchSpecification.EnvironmentB64 = encodeTextEnv(map[string]string{
+				common.UtilsImageEnv:                "utils:latest",
+				common.InitImageEnv:                 "init:latest",
+				common.OTelContainerEnv:             "registry.example.com/org/byoo-otel-collector:1.2.3",
+				"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
+				"INFERENCE_PORT":                    "8080",
+				"HELM_CHART_INFERENCE_SERVICE_NAME": "inference-svc",
+				"NVCF_WORKER_TOKEN":                 "worker-token",
+				"NVCF_FQDN_GRPC":                    "grpc.example.com",
+				"FUNCTION_ID":                       "function-id",
+				"FUNCTION_VERSION_ID":               "function-version-id",
+				"NCA_ID":                            "nca-id",
+			})
+			telemetries := &common.TelemetriesLaunchSpecification{}
+			telemetries.Telemetries.Logs = &common.Telemetry{Protocol: "http", Provider: "SPLUNK", Endpoint: "endpoint", Name: "logs"}
+			telemetries.Telemetries.Metrics = &common.Telemetry{Protocol: "http", Provider: "GRAFANA_CLOUD", Endpoint: "endpoint", Name: "metrics"}
+			msg.LaunchSpecification.Telemetries = telemetries
+			tcfg := TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil), LLMInferenceStopPause: metav1.Duration{Duration: tc.configured}}
+			tcfg.FluentbitEnabled = true
 
-	objs, err := Translate(msg, TranslateConfig{TranslateConfig: newFunctionTranslateConfig(nil)})
-	require.NoError(t, err)
+			objs, err := Translate(msg, tcfg)
+			require.NoError(t, err)
 
-	worker := findContainerByName(t, findPodByName(t, objs, common.UtilsPodName).Spec.Containers, LLMWorkerContainerName)
-	assert.NotContains(t, envSliceToMap(worker.Env), pylonDrainTimeoutEnv)
+			utils := findPodByName(t, objs, common.UtilsPodName)
+			assert.Equal(t, tc.wantDrain, pylonDrainTimeout(t, findContainerByName(t, utils.Spec.Containers, LLMWorkerContainerName)))
+			assert.Equal(t, tc.wantGP, gracePeriod(t, utils))
+			for _, name := range []string{common.ByooOTelCollectorPodNameBase, common.FluentbitContainerName} {
+				c := findContainerByName(t, utils.Spec.Containers, name)
+				require.NotNil(t, c.Lifecycle, "sidecar %q has no lifecycle hooks", name)
+				require.NotNil(t, c.Lifecycle.PreStop, "sidecar %q has no preStop hook", name)
+				require.NotNil(t, c.Lifecycle.PreStop.Sleep, "sidecar %q preStop is not a sleep action", name)
+				assert.Equal(t, tc.wantPause, time.Duration(c.Lifecycle.PreStop.Sleep.Seconds)*time.Second,
+					"sidecar %q must keep shipping the chart's telemetry while Pylon drains", name)
+			}
+		})
+	}
 }

@@ -31,6 +31,10 @@ component level. See [What to test](#what-to-test).
 - Never mock `@tanstack/react-router`. Render a real router instead.
 - The helper sets only the router options tests assert on (today
   `defaultErrorComponent`). Add another option only when a test needs it.
+- A component that renders React Flow needs `mockReactFlow` from
+  `~/testing/mockReactFlow` in `beforeEach`, and so does any page test that
+  shows one. Without it React Flow keeps nodes hidden, and role queries skip
+  them.
 
 ## Where tests live
 

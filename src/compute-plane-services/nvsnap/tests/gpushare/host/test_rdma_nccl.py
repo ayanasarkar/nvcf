@@ -214,7 +214,7 @@ int main(int argc, char **argv)
     if (!strcmp(c, "samemap")) open_map("uverbs0", 0);
     if (!strcmp(c, "foreignev") && timerfd_create(CLOCK_MONOTONIC, 0) < 0) return 5;
     int o, m;
-    int scanned = rdma_files(&o, &m, 1) == 0;
+    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
     printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
     char rep[GPUSHARE_REPLY_MAX];
     do_py(rep, sizeof(rep), mx_py, sizeof(mx_py), "mx", "pause", "");

@@ -138,7 +138,7 @@ func TestTokenGuardRequiredWithoutTokenDeniesAll(t *testing.T) {
 // liveness and Prometheus. pprof deliberately is NOT exempt: profiles expose
 // memory contents and goroutine state.
 func TestTokenGuardExemptPaths(t *testing.T) {
-	for _, p := range []string{"/health", "/metrics"} {
+	for _, p := range []string{"/health", "/ready", "/metrics"} {
 		if ran, code := served(t, AuthRequired, "tok", "", p); !ran || code != http.StatusOK {
 			t.Errorf("%s required a token: ran=%v code=%d", p, ran, code)
 		}

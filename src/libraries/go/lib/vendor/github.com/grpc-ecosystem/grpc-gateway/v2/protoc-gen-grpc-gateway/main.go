@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Command protoc-gen-grpc-gateway is a plugin for Google protocol buffer
 // compiler to generate a reverse-proxy, which converts incoming RESTful
 // HTTP/1 requests gRPC invocation.

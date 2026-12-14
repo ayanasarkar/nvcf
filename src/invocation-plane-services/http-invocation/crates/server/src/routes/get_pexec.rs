@@ -33,7 +33,6 @@ use crate::routes::app_error::AppError;
 use crate::routes::http_headers::{inject_invocation_region_header, remove_hop_by_hop_headers};
 use crate::settings::AppConfig;
 use crate::worker_streams::WorkerStreamService;
-use anyhow::Context;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -94,14 +93,7 @@ pub async fn pexec_status(
     span.record("request_id", request_id_string.clone());
     remove_hop_by_hop_headers(headers);
 
-    let poll_duration = super::post_pexec::poll_duration(headers, false)
-        .context("failed to parse poll duration")
-        .map_err(|err| {
-            AppError(
-                ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
-                    .with_detail(err.to_string()),
-            )
-        })?;
+    let poll_duration = super::post_pexec::parse_poll_duration(headers, false)?;
 
     let existing_request = match nats_service.get_request_mapping(request_id).await? {
         None => {
@@ -174,8 +166,7 @@ pub async fn pexec_status(
     let response_authorization_token =
         worker_stream_service.generate_response_token(request_id, response_tx);
 
-    let headers = crate::routes::post_pexec::to_nvcf_request_headers(headers)
-        .context("failed to parse http request headers")?;
+    let headers = crate::routes::post_pexec::to_nvcf_request_headers(headers)?;
     let five_mb = Information::new::<information::mebibyte>(5).get::<information::byte>();
     let payload = WorkerInvokeFunctionRequest {
         request_id: request_id.to_string(),

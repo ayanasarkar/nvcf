@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
@@ -19,6 +20,8 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 	now := u.now()
 	u.saveUnsavedReceipts(now)
 	u.applyReleaseRequests()
+	batches := u.store.Batches()
+	u.prepareReleaseGrace(batches, now)
 	// The ages come from the journal; they are set before the status calls
 	// too, so a round of slow calls never holds them back.
 	u.observeJobAges(now)
@@ -28,7 +31,11 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 		slog.Warn("finish recorded confirmations", "error", safeError(err))
 	}
 	polled := map[string]bool{}
-	for _, b := range u.store.Batches() {
+	for _, b := range batches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		if b.Receipt == nil || b.Receipt.Backend != u.name {
 			continue
 		}
@@ -37,22 +44,44 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 			polled[b.ID] = true
 		case journal.StateStranded:
 			polled[b.ID] = true
-			if now.Sub(u.polledAt(b.ID)) < strandedPollInterval {
+			if now.Before(u.lastStatus[b.ID].retryAt) {
 				continue
+			}
+			last := u.polledAt(b.ID)
+			deadline := b.UpdatedAt.Add(u.cfg.StrandedAutoReleaseWait)
+			waitEnded := *u.cfg.StrandedAutoReleases > 0 && !now.Before(deadline) && last.Before(deadline)
+			if now.Sub(last) < strandedPollInterval {
+				if !waitEnded && !u.autoReleaseDeferred[b.ID] {
+					continue
+				}
+				if u.autoReleaseBlocked(b, now) {
+					u.autoReleaseDeferred[b.ID] = true
+					continue
+				}
 			}
 		default:
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		// Every unblock gets one fresh read. A cadence read also consumes
+		// any old deferral; only an eligible blocked result can set it again.
+		delete(u.autoReleaseDeferred, b.ID)
 		u.stateMu.Lock()
 		u.lastPolled[b.ID] = now
 		u.stateMu.Unlock()
 		statusCtx, cancel := withTimeout(ctx, u.cfg.RetryPolicy.AttemptTimeout)
 		status, err := u.pollJob(statusCtx, b.Receipt.ID)
 		cancel()
-		if err := u.applyStatus(b, status, err, now); err != nil {
+		readAt := u.now()
+		u.lastStatus[b.ID] = autoReleaseStatus{status: status, readAt: readAt}
+		if !u.lastStatus[b.ID].eligible(b) {
+			u.stateMu.Lock()
+			delete(u.releaseExemptUntil, b.ID)
+			if !readAt.Before(b.UpdatedAt.Add(u.cfg.StrandedAutoReleaseWait + time.Hour)) {
+				u.releaseGrace[b.ID] = time.Time{}
+			}
+			u.stateMu.Unlock()
+		}
+		if err := u.applyStatus(b, status, err, readAt); err != nil {
 			slog.Error("record job status", "batch", b.ID, "error", safeError(err))
 		}
 	}
@@ -61,10 +90,27 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 	return nil
 }
 
+// pointJobAgeSnapshot lets tests wait for the snapshot before changing exemptions.
+const pointJobAgeSnapshot = "job-age-snapshot"
+
 // observeJobAges sets oldest_job_age for jobs still waiting for an outcome
-// and for jobs kept for an operator, each zero when there is none, so a
+// and for stranded jobs, each zero when there is none, so a
 // stuck job shows by itself and not only as a rising oldest_pending_age.
 func (u *Uploader) observeJobAges(now time.Time) {
+	u.jobAgesMu.Lock()
+	defer u.jobAgesMu.Unlock()
+	u.stateMu.Lock()
+	ready := u.releaseGaugeReady
+	exemptUntil := maps.Clone(u.releaseExemptUntil)
+	u.stateMu.Unlock()
+	u.point(pointJobAgeSnapshot)
+	// Journal writes hold their lock across fsync. Wait without blocking
+	// other users of the uploader's state mutex.
+	needsOperator := 0
+	if ready {
+		needsOperator = u.store.CountStrandedBefore(now.Add(-u.cfg.StrandedAutoReleaseWait-time.Hour), now, exemptUntil)
+	}
+	u.metrics.Set(telemetry.JobsStrandedNeedsOperator, float64(needsOperator), nil)
 	ages := map[string]time.Duration{"submitted": 0, "stranded": 0}
 	oldest := u.store.OldestJobAges(now, journal.StateSubmitted, journal.StateAmbiguous, journal.StateStranded)
 	for state, age := range oldest {
@@ -82,7 +128,7 @@ func (u *Uploader) observeJobAges(now time.Time) {
 func (u *Uploader) applyStatus(b journal.Batch, status backend.Status, err error, now time.Time) error {
 	if status == "" {
 		// The read failed, so the job's state is unknown: keep polling,
-		// and keep the job for an operator once it is past the max job age.
+		// and strand the job once it is past the max job age.
 		fault := backend.Classify(u.client, err)
 		u.countAuth(fault)
 		u.policy.Failed(now, u.caps, retry.Failure{Key: b.ID, Lane: b.Destination, Stage: retry.StageStatus, Fault: fault, JobID: true, Attempts: b.Attempts + 1})
@@ -113,14 +159,17 @@ func (u *Uploader) applyStatus(b journal.Batch, status backend.Status, err error
 			return u.strand(b, "job unfinished past the max job age; it is kept and polled less often")
 		}
 	case backend.StatusNotFound:
+		if b.State == journal.StateStranded {
+			return u.autoRelease(b, status, now)
+		}
 		if unresolved(b) {
-			return u.strand(b, "the backend has no record of the job; it is kept for an operator")
+			return u.strand(b, "the backend has no record of the job; it is stranded")
 		}
 	case backend.StatusFailed:
 		if b.State == journal.StateStranded {
 			// A stranded job is counted in jobs_stranded. Counting its
 			// failed status on every poll would inflate the failure rate.
-			return nil
+			return u.autoRelease(b, status, now)
 		}
 		u.metrics.Add(telemetry.Uploads, 1, telemetry.Labels{"status": "failure"})
 		fault := backend.Classify(u.client, err)
@@ -167,18 +216,22 @@ func (u *Uploader) pastMaxAge(b journal.Batch, now time.Time) bool {
 	return unresolved(b) && !b.SubmittedAt.IsZero() && now.Sub(b.SubmittedAt) > u.cfg.MaxJobAge
 }
 
-// strand keeps a job for an operator: it is polled less often and never
-// sent again automatically.
+// strand keeps a job pinned and polls it less often. A later failed or
+// not_found status may release it after the wait, within the resend allowance.
 func (u *Uploader) strand(b journal.Batch, message string) error {
 	u.metrics.Add(telemetry.JobsStranded, 1, nil)
-	slog.Warn(message, "batch", b.ID)
+	release := "no automatic release left; kept for an operator"
+	if _, allowed := u.autoReleaseAllowance(b); allowed {
+		release = "automatic release after the wait if its status is failed or not_found"
+	}
+	slog.Warn(message, "batch", b.ID, "release", release)
 	return u.store.MarkBatchStranded(b.ID)
 }
 
 // resendOnce sends again, as a new job, the work of a job that failed in a
 // way that may still have landed. It does so once per member, counted as a
-// possible duplicate; a job whose members were already sent again this way
-// is kept for an operator.
+// possible duplicate. A job whose members were already sent again this way
+// is stranded, subject to the automatic-release wait and allowance.
 func (u *Uploader) resendOnce(b journal.Batch) error {
 	for _, m := range b.Members {
 		seg, ok := u.store.Segment(m.SegmentID)
@@ -186,7 +239,7 @@ func (u *Uploader) resendOnce(b journal.Batch) error {
 			continue
 		}
 		if seg.ResendsTo(b.Destination) > 0 {
-			return u.strand(b, "job failed again in a way that may have landed; it is kept for an operator")
+			return u.strand(b, "job failed again in a way that may have landed; it is stranded")
 		}
 	}
 	err := u.store.ReleaseForResend(b.ID)
@@ -204,9 +257,15 @@ func (u *Uploader) confirmed(b journal.Batch, now time.Time) {
 	u.stateMu.Lock()
 	for _, m := range b.Members {
 		bytes += m.Bytes
-		delete(u.solo, m.SegmentID)
+		if seg, ok := u.store.Segment(m.SegmentID); !ok || confirmedEverywhere(seg) {
+			delete(u.solo, m.SegmentID)
+		}
 	}
 	delete(u.lastPolled, b.ID)
+	delete(u.lastStatus, b.ID)
+	delete(u.autoReleaseDeferred, b.ID)
+	delete(u.releaseGrace, b.ID)
+	delete(u.releaseExemptUntil, b.ID)
 	u.stateMu.Unlock()
 	u.policy.Breaker().Succeeded()
 	u.policy.Succeeded(now, b.Destination, failureKey(b.Members))
@@ -249,6 +308,10 @@ func (u *Uploader) forgetUnpolled(polled map[string]bool) {
 	for id := range u.lastPolled {
 		if !polled[id] {
 			delete(u.lastPolled, id)
+			delete(u.lastStatus, id)
+			delete(u.autoReleaseDeferred, id)
+			delete(u.releaseGrace, id)
+			delete(u.releaseExemptUntil, id)
 		}
 	}
 }

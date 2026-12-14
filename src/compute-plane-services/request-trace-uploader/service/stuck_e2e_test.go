@@ -265,9 +265,10 @@ func TestWorkSentAgainOnceGoesAloneSoNewSegmentsAreNotStrandedWithIt(t *testing.
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)}, []string{uploadertest.RequestEnd("b", 1)})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	fake.Script(unconfirmedJob(), unconfirmedJob(), unconfirmedJob(), backendtest.SubmitStep{})
 	metrics := newMetrics(t)
@@ -388,6 +389,9 @@ func TestOldestJobAgeTracksWaitingAndStrandedJobs(t *testing.T) {
 	}
 	offset.Store(int64(config.DefaultPendingJobLimit + time.Minute))
 	_ = uploader.Pass(context.Background())
+	// Submit the replacement before aging it: the journal now shares the
+	// test clock, so each new job starts with its own fresh submitted time.
+	passUntil(t, uploader, func() bool { return fake.SubmitCalls() == 2 })
 	offset.Store(int64(2*config.DefaultPendingJobLimit + 3*time.Minute))
 	passUntil(t, uploader, func() bool { stranded, _ := metrics.Value(telemetry.JobsStranded, nil); return stranded > 0 })
 	if got := age("stranded"); got < float64(config.DefaultPendingJobLimit/time.Second) {
@@ -406,7 +410,10 @@ func TestPollingAStrandedFailedJobDoesNotCountNewFailures(t *testing.T) {
 	fake.Script(unconfirmedJob(), unconfirmedJob(), unconfirmedJob())
 	clock, offset := offsetClock()
 	metrics := newMetrics(t)
-	uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics, Now: clock}, nil)
+	// This checks repeated status reads of the same stranded job, without
+	// creating replacement jobs after the clock passes their release wait.
+	uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics, Now: clock},
+		map[string]string{config.EnvStrandedAutoReleases: "0"})
 
 	passUntil(t, uploader, func() bool { stranded, _ := metrics.Value(telemetry.JobsStranded, nil); return stranded > 0 })
 	before, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "failure"})
@@ -494,7 +501,7 @@ func TestOldestJobAgeAdvancesDuringALongPollRound(t *testing.T) {
 	metrics := newMetrics(t)
 	listener, _ := listen(t)
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener, Metrics: metrics, Now: clock},
-		map[string]string{config.EnvSpoolCheckInterval: "1s"})
+		map[string]string{config.EnvSpoolCheckInterval: "1s", config.EnvDrainTimeout: "250ms"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()

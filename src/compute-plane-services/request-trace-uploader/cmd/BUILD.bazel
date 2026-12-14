@@ -19,9 +19,13 @@ go_binary(
     visibility = ["//visibility:public"],
 )
 
+# The uploader is built pure (--@rules_go//go/config:pure in .bazelrc), so it
+# links no libc. The static base drops libc6, zlib1g, and the OpenSSL
+# packages that distroless_go ships and the uploader never loads, and keeps
+# the nvs user, CA certificates, and tzdata.
 go_oci_image(
     name = "image",
-    base = "@distroless_go",
+    base = "@nvidia_distroless_static",
     binary = ":request-trace-uploader",
     tags = ["nvcf-request-trace-uploader"],
     visibility = ["//visibility:public"],

@@ -23,7 +23,9 @@ import static com.nvidia.nvcf.util.NvcfConstants.SPAN_TAG_FUNCTION_VERSION_ID;
 import static com.nvidia.nvcf.util.NvcfConstants.SPAN_TAG_NCA_ID;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.nvidia.boot.migration.notification.service.DataMigration;
 import com.nvidia.nvcf.configuration.scheduler.FunctionDeploymentsTaskProperties;
+import com.nvidia.nvcf.persistence.function.FunctionsDeploymentRepository;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
 import com.nvidia.nvcf.service.function.FunctionDeploymentContext;
@@ -45,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.stereotype.Service;
@@ -54,6 +57,11 @@ import org.springframework.stereotype.Service;
 @RefreshScope
 @ConditionalOnProperty(
         name = "nvcf.scheduler.enabled", havingValue = "true", matchIfMissing = true)
+@DataMigration(
+        keyspace = "nvcf_api",
+        newColumns = {"functions_deployment_v2.shard_id"},
+        requiresTables = {"functions_deployment_v2"},
+        description = "Populate shard_id for existing function deployments")
 public class FunctionDeploymentsTask implements AutoCloseable {
 
     private static final String MESG_FUNCTION_DEPLOYMENTS_DURATION =
@@ -64,6 +72,8 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             "Region '{}': Processed '{}' function deployments";
     private static final String MESG_FAILED_PROCESS_DEPLOYMEMT =
             "Region '{}', Function version '{}': Failed to process deployment - '{}'";
+    private static final String MESG_FAILED_POPULATE_SHARD =
+            "Region '{}', Function version '{}': Failed to populate deployment shard - '{}'";
 
     private static final String SPAN_FUNCTION_DEPLOYMENTS = "function-deployments";
     private static final String SPAN_HANDLE_DEPLOYMENT = "handle-function-deployment";
@@ -82,6 +92,10 @@ public class FunctionDeploymentsTask implements AutoCloseable {
     private final FunctionDeploymentsTaskProperties taskProperties;
     private final Tracer tracer;
     private final FunctionDeploymentService functionDeploymentService;
+    private final FunctionsDeploymentRepository deploymentRepository;
+
+    @Value("${nvcf.scheduler.deployment-shard-backfill.enabled:true}")
+    private boolean deploymentShardBackfillEnabled = true;
 
     public FunctionDeploymentsTask(
             FunctionLookupService functionLookupService,
@@ -90,7 +104,8 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             FunctionDeploymentReconciliationService functionDeploymentReconciliationService,
             FunctionDeploymentLookupService functionDeploymentLookupService,
             Tracer tracer,
-            FunctionDeploymentService functionDeploymentService) {
+            FunctionDeploymentService functionDeploymentService,
+            FunctionsDeploymentRepository deploymentRepository) {
         this.functionLookupService = functionLookupService;
         this.gracefulDeploymentCleanupService = gracefulDeploymentCleanupService;
         this.concurrentTaskExecutor = Executors.newFixedThreadPool(
@@ -100,6 +115,7 @@ public class FunctionDeploymentsTask implements AutoCloseable {
         this.taskProperties = taskProperties;
         this.tracer = tracer;
         this.functionDeploymentService = functionDeploymentService;
+        this.deploymentRepository = deploymentRepository;
     }
 
     @Timed(value = "nvcf.scheduler.function.deployments")
@@ -206,19 +222,40 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             FunctionDeploymentContext deploymentContext,
             Span span) {
         span.tag(SPAN_TAG_FUNCTION_STATUS, function.getFunctionStatus().toString());
-        var deployment = deploymentContext.deployment();
+        var updatedContext = populateShardId(deploymentContext);
         return switch (function.getFunctionStatus()) {
             case ACTIVE, DEPLOYING, DEGRADING, DEGRADED ->
                     // Instances are requested initially during deploy in FunctionDeploymentService.
                     // When the instances are active/running, the function will be set to active.
                     functionDeploymentReconciliationService.reconcile(
-                            function, deploymentContext, taskProperties.getCurrentRegion());
+                            function, updatedContext, taskProperties.getCurrentRegion());
             case ERROR ->
                     // Only clean deployments in ERROR status that have not been updated for 7 days.
-                    functionDeploymentService.cleanupErroredDeployment(function, deployment);
+                    functionDeploymentService.cleanupErroredDeployment(
+                            function, updatedContext.deployment());
             case INACTIVE ->
-                    gracefulDeploymentCleanupService.cleanup(function, deploymentContext);
+                    gracefulDeploymentCleanupService.cleanup(function, updatedContext);
         };
+    }
+
+    private FunctionDeploymentContext populateShardId(FunctionDeploymentContext context) {
+        var deployment = context.deployment();
+        if (!deploymentShardBackfillEnabled || deployment.getShardId() != null) {
+            return context;
+        }
+
+        var versionId = deployment.getKey().getFunctionVersionId();
+        try {
+            var updatedDeployment = deployment.toBuilder()
+                    .shardId(FunctionDeploymentEntity.shardId(versionId))
+                    .build();
+            var savedDeployment = deploymentRepository.save(updatedDeployment);
+            return new FunctionDeploymentContext(savedDeployment, context.gpuSpecs());
+        } catch (Exception ex) {
+            log.error(MESG_FAILED_POPULATE_SHARD,
+                      taskProperties.getCurrentRegion(), versionId, ex.getMessage(), ex);
+            return context;
+        }
     }
 
     private Map<String, Object> deploymentTags(FunctionDeploymentContext deploymentContext) {

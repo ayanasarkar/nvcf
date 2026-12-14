@@ -1065,7 +1065,10 @@ func TestClusterGroupListLocalResponses(t *testing.T) {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			out, err := runLocalCoverageHTTPCommand(t, status, tc.body, false, runClusterList, nil)
+			cmd := setupClusterListTest(t, map[string]string{"token": "coverage-test-token"})
+			srv, auths, _ := fakeClusterGroupsServer(t, status, tc.body)
+			out, err := runClusterListCmd(t, cmd, srv.URL)
+			assert.Equal(t, []string{"Bearer coverage-test-token"}, *auths)
 			if tc.wantErr {
 				require.ErrorContains(t, err, "failed to list cluster groups")
 				return

@@ -17,31 +17,34 @@
 
 import {
 	Button,
-	Divider,
+	Flex,
 	PageHeader,
 	Panel,
-	Text,
+	Spinner,
+	StatusMessage,
 } from "@nvidia/foundations-react-core";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
+	AlertTriangleIcon,
 	BoxesIcon,
 	ChevronRight,
 	ExternalLinkIcon,
 	FunctionSquareIcon,
 	LayoutDashboardIcon,
 } from "lucide-react";
+import { AsyncBoundary } from "~/components/AsyncBoundary";
 import { getActiveNcaId } from "~/features/accounts/getActiveNcaId";
-import { ClusterStatsPanel } from "~/features/clusters/components/ClusterStatsPanel";
-import { ReadyClusterCards } from "~/features/clusters/components/ReadyClusterCards";
-import { getStatusLabel } from "~/features/clusters/components/StatusBadge";
-import { ControlPlaneStatsPanel } from "~/features/control-plane/components/ControlPlaneStatsPanel";
-import { FunctionStatsPanel } from "~/features/functions/components/FunctionStatsPanel";
+import { NeedAttentionStatPanel } from "~/features/clusters/components/NeedAttentionStatPanel";
+import { ClusterTopology } from "~/features/clusters/components/topology/ClusterTopology";
+import { ActiveDeploymentsStatPanel } from "~/features/functions/components/ActiveDeploymentsStatPanel";
 import { RecentFunctionsList } from "~/features/functions/components/RecentFunctionsList";
-import { getGetClustersQueryOptions } from "~/generated/api/clusters/clusters";
+import {
+	getGetClustersQueryOptions,
+	useGetClustersSuspense,
+} from "~/generated/api/clusters/clusters";
 import { getGetControlPlaneStatusQueryOptions } from "~/generated/api/control-plane/control-plane";
 import { getGetAllFunctionDeploymentsQueryOptions } from "~/generated/api/function-deployment/function-deployment";
 import { getGetAllFunctionsQueryOptions } from "~/generated/api/function-management/function-management";
-import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 
 export const Route = createFileRoute("/")({
 	head: () => ({ meta: [{ title: "Dashboard · NVCF" }] }),
@@ -88,59 +91,73 @@ function PageHeading() {
 	);
 }
 
+function ComputeClustersTopology({ ncaId }: { ncaId: string }) {
+	const { data: clusters } = useGetClustersSuspense(ncaId);
+	return <ClusterTopology clusters={clusters} key={ncaId} ncaId={ncaId} />;
+}
+
 function Dashboard() {
 	const { ncaId } = Route.useLoaderData();
 
 	return (
 		<div className="flex flex-col gap-6">
 			<PageHeading />
-			<div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-				<ControlPlaneStatsPanel />
-				<ClusterStatsPanel ncaId={ncaId} />
-				<FunctionStatsPanel ncaId={ncaId} />
+			<div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+				<NeedAttentionStatPanel ncaId={ncaId} />
+				<ActiveDeploymentsStatPanel ncaId={ncaId} />
 			</div>
-			<Divider />
-			<section
-				aria-labelledby="ready-clusters-heading"
-				className="flex flex-col gap-6"
-			>
-				<div className="flex justify-between items-center">
-					<div className="flex gap-2 items-center">
-						<BoxesIcon size="1em" />
-						<Text id="ready-clusters-heading" kind="title/xs">
-							Ready Compute Clusters
-						</Text>
-					</div>
-					<Button asChild kind="tertiary" size="small">
-						<Link
-							search={{
-								filters: [
-									{
-										id: "status",
-										value: [getStatusLabel(GetClusterResponseStatus.READY)],
-									},
-								],
-							}}
-							to="/clusters"
-							viewTransition
-						>
-							View All <ChevronRight size="1em" />
-						</Link>
-					</Button>
-				</div>
-				<ReadyClusterCards ncaId={ncaId} />
-			</section>
-			<Divider />
 			<Panel
 				attributes={{
 					PanelHeader: {
 						className: "-mx-6 px-6 pb-4 border-b border-base",
 					},
 				}}
-				elevation="high"
 				slotHeading={
 					<div className="flex items-center justify-between">
-						Recent Functions
+						<h2>Compute Clusters</h2>
+						<Button asChild kind="tertiary" size="small">
+							<Link to="/clusters" viewTransition>
+								View All <ChevronRight size="1em" />
+							</Link>
+						</Button>
+					</div>
+				}
+				slotIcon={<BoxesIcon />}
+			>
+				<div className="h-150">
+					<AsyncBoundary
+						errorFallback={({ resetErrorBoundary }) => (
+							<Flex align="center" className="h-full" justify="center">
+								<StatusMessage
+									slotFooter={
+										<Button kind="secondary" onClick={resetErrorBoundary}>
+											Retry
+										</Button>
+									}
+									slotHeading="Failed to load clusters."
+									slotMedia={<AlertTriangleIcon />}
+								/>
+							</Flex>
+						)}
+						fallback={
+							<Flex align="center" className="h-full" justify="center">
+								<Spinner slotDescription="Loading clusters..." />
+							</Flex>
+						}
+					>
+						<ComputeClustersTopology ncaId={ncaId} />
+					</AsyncBoundary>
+				</div>
+			</Panel>
+			<Panel
+				attributes={{
+					PanelHeader: {
+						className: "-mx-6 px-6 pb-4 border-b border-base",
+					},
+				}}
+				slotHeading={
+					<div className="flex items-center justify-between">
+						<h2>Recent Functions</h2>
 						<Button asChild kind="tertiary" size="small">
 							<Link to="/functions" viewTransition>
 								View All <ChevronRight size="1em" />

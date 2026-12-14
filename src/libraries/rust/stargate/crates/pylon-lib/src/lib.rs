@@ -57,8 +57,8 @@ pub use quic_http_tunnel::{
     UpstreamBackend, start_quic_http_tunnel, start_reverse_quic_tunnel,
 };
 pub use registration::{
-    ClientError, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, InferenceServerRegistrationClient,
-    InferenceServerRegistrationConfig,
+    ClientError, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, DEFAULT_WATCH_IDLE_TIMEOUT,
+    InferenceServerRegistrationClient, InferenceServerRegistrationConfig,
 };
 pub use request_observer::{
     RequestObservation, RequestObservationEndpoint, RequestObservationState,

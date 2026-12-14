@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Package gocron : A Golang Job Scheduling Package.
 //
 // An in-process scheduler for periodic jobs that uses the builder pattern

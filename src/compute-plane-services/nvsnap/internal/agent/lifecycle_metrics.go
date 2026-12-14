@@ -200,6 +200,7 @@ func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leade
 	gpu := c.a.podGPU(ctx, leader)
 	reason := metrics.Reason(why)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureRefused, reason, gpu, ranks)
+	metrics.CountNotCapturable(why)
 	log.WithFields(logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "outcome": metrics.CaptureRefused,
 		"reason": reason, "ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle(), "error": truncate(why, groupReasonMax)}).Info(captureSummary)
 	c.a.podEvent(leader, true, eventCaptureRefused, "the configuration cannot be captured: %s", truncate(why, groupReasonMax))
@@ -233,6 +234,7 @@ func (c *criuAutoRestorer) observeGPUShareFailed(ctx context.Context, pod *corev
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := podRanks(pod)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureGPUShareFailed, "gpushare", gpu, ranks)
+	metrics.CountHarm(metrics.HarmGPUShareFailed)
 	log.WithFields(logrus.Fields{"method": metrics.MethodCRIU, "outcome": metrics.CaptureGPUShareFailed,
 		"ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle()}).Info(captureSummary)
 }

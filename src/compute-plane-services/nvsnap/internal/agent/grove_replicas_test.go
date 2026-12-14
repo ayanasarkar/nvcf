@@ -20,6 +20,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -489,5 +490,76 @@ func TestDeleteCompanionUnlessClaimed(t *testing.T) {
 	}
 	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "nats-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the unclaimed companion was not deleted: %v", err)
+	}
+}
+
+// plainGPUPod is a GPU pod of a PodClique of no scaling group, as Grove
+// runs a disaggregated graph's prefill workers.
+func plainGPUPod(name string, phase corev1.PodPhase) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn", UID: types.UID(name + "-uid")},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")}}}}},
+		Status: corev1.PodStatus{Phase: phase},
+	}
+}
+
+// A Grove instance whose namespace also runs GPU pods of no scaling group
+// (DeepSeek: a decode gang beside prefill PodCliques, all behind one
+// frontend) is not captured or restored as a group, and its companions
+// start cold: the scaling groups' replicas did not count those pods, so a
+// decode capture took the frontends the prefill workers use.
+func TestSharedCompanions_GPUPodsOutsideGrove(t *testing.T) {
+	etcd := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-0", Namespace: "fn"}}
+	cpu := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils", Namespace: "fn"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	for _, tc := range []struct {
+		name   string
+		others []*corev1.Pod
+		want   bool
+		reason string
+	}{
+		{"the Grove instance alone", nil, true, ""},
+		{"a CPU pod beside it", []*corev1.Pod{cpu}, true, ""},
+		{"a prefill PodClique's GPU pod", []*corev1.Pod{plainGPUPod("prefilla-x", corev1.PodRunning)}, false, "prefilla-x of the namespace is of no Grove scaling group"},
+		{"one still pending", []*corev1.Pod{plainGPUPod("prefilla-x", corev1.PodPending)}, false, "prefilla-x"},
+		// (A companion is refused here by its own check, "already runs",
+		// which reads pods otherwise: not this test's.)
+		{"one that ended", []*corev1.Pod{plainGPUPod("prefilla-x", corev1.PodSucceeded)}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := fake.NewSimpleClientset()
+			for _, p := range tc.others {
+				if _, err := kc.CoreV1().Pods("fn").Create(context.Background(), p.DeepCopy(), metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := &Agent{kubeClient: kc, log: logrus.New(), groveReplicas: replicasOf(map[string]int{"w": 1}, nil)}
+			got, why := a.criuGroupAdmits(context.Background(), groveRank("w-0-ldr", "0", "0"), webhook.CRIUGroup{})
+			if got != tc.want || !strings.Contains(why, tc.reason) {
+				t.Errorf("rank admits = %v (%q), want %v (%q)", got, why, tc.want, tc.reason)
+			}
+			// Given no pods, the check lists them itself.
+			if why, err := a.sharedCompanionsReason(context.Background(), groveRank("w-0-ldr", "0", "0"), nil); err != nil || (why == "") != tc.want {
+				t.Errorf("listed: %q, %v; want refused %v", why, err, !tc.want)
+			}
+			if tc.name == "one that ended" {
+				return
+			}
+			got, why = a.criuCompanionAdmits(context.Background(), etcd, webhook.CRIUGroup{})
+			if got != tc.want || !strings.Contains(why, tc.reason) {
+				t.Errorf("companion admits = %v (%q), want %v (%q)", got, why, tc.want, tc.reason)
+			}
+		})
+	}
+}
+
+// A namespace without Grove keeps its rules: a plain GPU pod there is not
+// a Grove instance's neighbour (MiniMax-style workers, StatefulSets).
+func TestSharedCompanions_NoGroveUnchanged(t *testing.T) {
+	kc := fake.NewSimpleClientset(plainGPUPod("worker-1", corev1.PodRunning))
+	a := &Agent{kubeClient: kc, log: logrus.New(), groveReplicas: replicasOf(map[string]int{}, nil)}
+	pods, _ := kc.CoreV1().Pods("fn").List(context.Background(), metav1.ListOptions{})
+	if why := a.namespaceSharesCompanions(context.Background(), "fn", pods.Items); why != "" {
+		t.Errorf("companion refused in a namespace without Grove: %q", why)
 	}
 }

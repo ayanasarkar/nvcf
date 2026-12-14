@@ -44,6 +44,13 @@ caches are captured, and the engine starts again with them.
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.
 
+A restored Dynamo worker on Kubernetes discovery is registered only after its restore succeeded, so no frontend routes
+to its placeholder, whatever answers its readiness probe (`internal/agent/kube_discovery.go`). Until the agent acts on a restored engine that died, a
+frontend can still route to that rank. The agent acts when it sees the container restarted after the restore finished.
+Otherwise it acts when it has seen only the placeholder left, with no GPU process, on two looks at least a minute apart.
+It then removes the rank's registration, best effort, before it deletes the pod (`considerRestored`,
+`restoredEngineGone`, `internal/agent/restored_watch.go`). A readiness probe on the container closes that window.
+
 A pod that does not start under gpushare moves its configuration to cachedir only when the agent can name the
 configuration and knows its node bundle version, and the pod did not fail on a faulty GPU. Otherwise the pod is left
 as it is and keeps failing (`considerGPUShareFailure`, `internal/agent/criu_fallback.go`).
@@ -77,7 +84,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | Item | Status | Notes |
 |---|---|---|
 | containerd | Works | the chart default |
-| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O, and move the `/var/lib/containerd/...` paths to a directory that exists. 4 of 13 conformance scenarios failed on CRI-O, causes not recorded (GB300, agent `v0.2.89-mv216`, 2026-11-02, [record](results/CONFORMANCE-GB300-2026-11-02.md)) |
+| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O ([example](../deploy/helm/examples/values-crio.yaml)); nvsnap's data stays under `agent.dataRoot`, off the image filesystem ([Node data paths](operate/INSTALL.md#node-data-paths)). 4 of 13 conformance scenarios failed on CRI-O, causes not recorded (GB300, agent `v0.2.89-mv216`, 2026-11-02, [record](results/CONFORMANCE-GB300-2026-11-02.md)) |
 | GB300 | Works | |
 | H100 | cachedir works; checkpoint/restore not tested | |
 | NVIDIA driver 610, the same major on every GPU node | Works | `agent.criuMinDriverMajor` (610) |

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Package metrics provides a framework for application instrumentation. It's
 // primarily designed to help you get started with good and robust
 // instrumentation, and to help you migrate from a less-capable system like

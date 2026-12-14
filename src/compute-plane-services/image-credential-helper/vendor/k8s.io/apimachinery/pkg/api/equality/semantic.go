@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright 2014 The Kubernetes Authors.
 
@@ -42,6 +39,9 @@ var Semantic = conversion.EqualitiesOrDie(
 	},
 	func(a, b metav1.Time) bool {
 		return a.UTC() == b.UTC()
+	},
+	func(a, b metav1.FieldsV1) bool {
+		return a.Equal(b)
 	},
 	func(a, b labels.Selector) bool {
 		return a.String() == b.String()

@@ -308,7 +308,8 @@ func TestChatCompletionsStreamRelaysUpstreamChunksVerbatim(t *testing.T) {
 		t,
 		e,
 		"/v1/chat/completions",
-		`{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		`{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true,`+
+			`"stream_options":{"include_usage":true}}`,
 	)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	<-upstream.requests
@@ -696,6 +697,54 @@ func TestResponsesStreamReadsUncompressedStreamWhenClientAcceptsGzip(t *testing.
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Header().Get(echo.HeaderContentEncoding))
 	require.Equal(t, completed, rec.Body.String())
+}
+
+func TestResponsesDropsCallerStargateControlHeaders(t *testing.T) {
+	t.Parallel()
+
+	completed := "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"completed","output":[]}}` + "\n\n"
+	callerHeaders := map[string]string{
+		"X-Max-Wait-Ms":          "not-a-number",
+		"X-Request-Slo-Ms":       "not-a-number",
+		"X-Stargate-Max-Wait-Ms": "not-a-number",
+		"X-Cache-Affinity-Key":   "caller-key",
+		"X-Input-Tokens":         "not-a-number",
+		"X-Token-Estimate":       "not-a-number",
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			t.Parallel()
+
+			upstreamHeaders := make(chan http.Header, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				upstreamHeaders <- r.Header.Clone()
+				w.Header().Set(echo.HeaderContentType, "text/event-stream")
+				_, _ = io.WriteString(w, completed)
+			}))
+			t.Cleanup(upstream.Close)
+			e := newPassthroughAPI(t, upstream.URL)
+
+			clientBody := `{"model":"fn-alpha/company-name/model-name","input":"hi","stream":` + strconv.FormatBool(stream) + `}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(clientBody))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			for name, value := range callerHeaders {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			got := <-upstreamHeaders
+			for name, value := range callerHeaders {
+				require.NotContains(t, got.Values(name), value, name)
+			}
+			for _, name := range []string{"X-Input-Tokens", "X-Token-Estimate"} {
+				require.Len(t, got.Values(name), 1, name)
+			}
+		})
+	}
 }
 
 func TestResponsesStreamSendsNoFailureEventWhenClientGoesAway(t *testing.T) {

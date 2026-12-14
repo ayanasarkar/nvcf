@@ -23,6 +23,58 @@ resource.
 - Keep a dependency in the stack that installs or creates it.
 - Follow the nearest nested `AGENTS.md` when it adds stack-specific guidance.
 
+## Stack Versions
+
+A stack's version comes only from the `VERSION` file in its directory, not
+from commit or pull request titles. The stacks never run semantic-release, so
+a breaking `!` title such as `feat(stack)!:` does not make a major release.
+
+- A branch cut releases the train named in `VERSION` and opens a pull request
+  that bumps `VERSION` on `main` to the next minor (`X.Y+1.0`). Release
+  branches only add patches.
+- Nothing bumps a stack's major automatically. Without a `VERSION` change, a
+  breaking change ships in the next minor train.
+
+### Breaking stack changes
+
+A change is breaking when an existing install cannot take it as an ordinary
+upgrade. Examples include a one-way data or schema migration, a new major
+version of a pinned chart or service, and a removed or renamed setting.
+
+For a breaking change, compare `VERSION` with the highest major the stack has
+already released or cut. Count both stable tags and release branches: a train
+can be cut before its first stable tag exists, and `main` has already moved
+to that train's next minor by then.
+
+```bash
+stack=self-managed   # or nvcf-compute-plane, observability
+tags=$(git ls-remote --tags --refs origin "deploy/stacks/$stack/v*") &&
+branches=$(git ls-remote --heads origin "release-deploy/stacks/$stack/v*") &&
+printf '%s\n%s\n' "$tags" "$branches" \
+  | grep -E '/v[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+  | sed -E 's|.*/v([0-9]+)\..*|\1|' | sort -n | tail -1   # highest cut major
+cat "deploy/stacks/$stack/VERSION"                       # next train
+```
+
+If either `git ls-remote` fails, the command prints nothing. Fix the error and
+run it again; never decide from a partial result.
+
+- If the major in `VERSION` is higher than the highest cut major, an earlier
+  change already bumped it. Leave `VERSION` alone.
+- Otherwise, set `VERSION` to the next major (`M+1.0.0`, where `M` is the
+  highest cut major) in the same pull request. For example, with a `v2.0`
+  branch cut and `VERSION` at `2.1.0`, set `VERSION` to `3.0.0`.
+
+Branch cuts are manual and can land while a breaking pull request is open.
+For example, `VERSION` is already `2.0.0`, so the pull request leaves it alone,
+and then `v2.0` is cut and `main` moves to `2.1.0` before it merges. Run the
+check when you review a breaking stack change, and again on the rebased branch
+right before it merges. If a train was cut in between, raise `VERSION` before
+merging.
+
+See "Release branches" in
+[`docs/dev/github-release-process.md`](../../docs/dev/github-release-process.md).
+
 ## Dependency Changes
 
 For every dependency change:

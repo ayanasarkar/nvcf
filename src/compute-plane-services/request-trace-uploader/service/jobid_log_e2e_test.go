@@ -4,9 +4,12 @@
 package service_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
@@ -76,5 +79,57 @@ func TestAJobIDIsNotLoggedUnlessTheBackendSaysItIsSafe(t *testing.T) {
 	}
 	if id := fake.Jobs()[0].ID; strings.Contains(logs.String(), id) {
 		t.Fatalf("log carries the job id %q\n%s", id, logs.String())
+	}
+}
+
+func TestAutoReleaseLogsExcludeJobIDs(t *testing.T) {
+	logs := captureLogs(t)
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	fake := backendtest.NewFake()
+	fake.Script(unconfirmedJob(), unconfirmedJob())
+	var offset atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	uploader := newUploader(t, spool, logSafeFake{fake}, service.Options{Now: clock}, nil)
+	passUntil(t, uploader, func() bool { return strings.Contains(logs.String(), strandedAgain) })
+	offset.Store(int64(2 * time.Hour))
+	if err := uploader.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seenRelease, seenStrand := false, false
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := entry["msg"].(string)
+		release := strings.Contains(msg, "automatically released")
+		strand := msg == strandedAgain
+		if !release && !strand {
+			continue
+		}
+		if _, ok := entry["job"]; ok {
+			t.Fatal("strand or release carried a job id")
+		}
+		if entry["batch"] == "" || entry["level"] != "WARN" {
+			t.Fatalf("missing batch or WARN: %s", line)
+		}
+		if release {
+			seenRelease = true
+			if entry["segments"] != float64(1) || entry["resends"] != float64(2) {
+				t.Fatalf("release counts missing: %s", line)
+			}
+		}
+		if strand {
+			seenStrand = true
+			if entry["release"] == "" {
+				t.Fatal("strand omitted release guidance")
+			}
+		}
+	}
+	if !seenRelease || !seenStrand {
+		t.Fatal("missing strand or automatic release log")
 	}
 }

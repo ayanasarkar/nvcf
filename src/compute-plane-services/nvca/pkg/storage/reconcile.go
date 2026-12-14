@@ -71,6 +71,7 @@ const (
 	ConditionReasonImagePullFailed             = "ImagePullFailed"
 	ConditionReasonUnschedulable               = "Unschedulable"
 	ConditionReasonPodReady                    = "PodReady"
+	ConditionReasonPodNotReady                 = "PodNotReady"
 	ConditionTypeCleanupSuccessful             = "CleanupSuccessful"
 	ConditionReasonSomeObjectsPendingDeletion  = "SomeObjectsPendingDeletion"
 	ConditionReasonAllObjectsDeleted           = "AllObjectsDeleted"

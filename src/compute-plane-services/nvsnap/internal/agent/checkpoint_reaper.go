@@ -125,7 +125,8 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 }
 
 // retirableCachedirCaptures returns the cachedir captures under the
-// agent's checkpoint directory to retire (criu_fallback.go): those no
+// agent's checkpoint directory to retire (criu_fallback.go): any from
+// when the cachedir was HOME, and those no
 // cachedir record names, older than checkpointRetireAge and seeding no pod
 // on this node. A record whose configuration CRIU serves again, or whose
 // group record is gone, is deleted first: its captures are never seeded
@@ -184,7 +185,16 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	var out []string
 	for _, e := range ents {
 		id := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) || named[id] {
+		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+			continue
+		}
+		// From when the cachedir was HOME: it may hold credentials, and is
+		// never served or seeded (validCachedirCapture), named or not.
+		if man, err := readCachedirManifest(filepath.Join(a.config.CheckpointDir, id)); err == nil && man.Format != cachedirFormat {
+			out = append(out, id)
+			continue
+		}
+		if named[id] {
 			continue
 		}
 		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > checkpointRetireAge {

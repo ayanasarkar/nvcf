@@ -866,6 +866,36 @@ pub fn make_stargate_runtime_with_reverse_and_lb(
     build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
 }
 
+/// Like `make_stargate_runtime_with_reverse`, but tells Pylons to register
+/// through `registration_relay_url` and drops a registration that sends no
+/// update for `registration_update_idle_timeout`.
+pub fn make_stargate_runtime_with_reverse_registration_relay(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: Option<std::net::UdpSocket>,
+    registration_relay_url: String,
+    registration_update_idle_timeout: Duration,
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.grpc_pylon_dial_addr = Some(registration_relay_url);
+    config.registration_update_idle_timeout = registration_update_idle_timeout;
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
+pub fn make_stargate_runtime_with_reverse_and_registration_idle_timeout(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: Option<std::net::UdpSocket>,
+    idle_timeout: Duration,
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.registration_update_idle_timeout = idle_timeout;
+    config.registration_update_max_idle_timeout = idle_timeout;
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
 pub fn make_stargate_runtime_with_reverse_and_auth(
     id: &str,
     reverse_addr: SocketAddr,
@@ -908,9 +938,11 @@ pub fn make_stargate_runtime_with_shared_discovery_and_reverse(
     peers: Arc<Mutex<Vec<StargateInfo>>>,
     reverse_addr: SocketAddr,
     reverse_socket: Option<std::net::UdpSocket>,
+    tunnel_protocol: TunnelTransportProtocol,
 ) -> (SocketAddr, SocketAddr, StargateRuntime) {
     let mut config = base_ephemeral_config(id);
     config.dns_poll_interval = Duration::from_secs(1);
+    config.proxy_transport.quic.tunnel_protocol = tunnel_protocol;
     let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
     build_test_runtime(
         id,
@@ -1432,6 +1464,7 @@ fn test_registration_config(
         },
         min_update_interval: Duration::from_millis(100),
         stats_update_coalesce: Duration::from_millis(10),
+        watch_idle_timeout: Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT),
         reverse_tunnel,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,

@@ -101,6 +101,7 @@ nvcf-cli self-hosted uninstall --no-apply --compute-plane --cluster-name=ncp-loc
 |---|---|---|
 | `NVCF_TOKEN` | Admin JWT | `function create` / `deploy` / `update` / `delete`, cluster management (`cluster register`/`list-registered`/`rotate`/`delete`, `self-hosted` ops). Required for admin commands; preferred for the rest. |
 | `NVCF_API_KEY` | `nvapi-...` API key | `function invoke` / `list` / `get`, queue details. Falls back to `NVCF_TOKEN` when unset. |
+| `NVCF_ICMS_API_KEY` | `nvapi-...` ICMS-audience key | `cluster list`. From `api-key generate --for icms`. Falls back to `NVCF_TOKEN` when unset. |
 
 Token generation flow:
 
@@ -135,7 +136,7 @@ Token generation flow:
    ```
 
 2. `nvcf-cli init` calls the API Keys service via those endpoints and writes the admin token to `~/.nvcf-cli.state`. Use `nvcf-cli refresh` to rotate a stored token.
-3. After `init`, `nvcf-cli api-key generate` mints function + task API keys (also stored in state).
+3. After `init`, `nvcf-cli api-key generate` mints function, task and Event Ledger API keys (also stored in state). `--for icms` mints the ICMS key `cluster list` uses.
 
 After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands work without exporting `NVCF_TOKEN` or `NVCF_API_KEY`. Export the env var only to override the stored value (for example a shorter-lived token from CI).
 
@@ -161,7 +162,7 @@ After `init`, the credentials live in `~/.nvcf-cli.state`, so later commands wor
 | `nvcf-cli cluster list-registered --nca-id=Y [--icms-url=URL]` | List self-hosted cluster registrations from ICMS | Check registered compute-plane names and IDs with the admin token |
 | `nvcf-cli cluster rotate --cluster-id=ID` | Rotate cluster JWKS in ICMS | When NVCA's K8s signing key changed and PSAT verification started 401-ing |
 | `nvcf-cli cluster delete --cluster-id=ID` | Remove cluster registration from ICMS | **Confirm with user.** Destroys ICMS state for the cluster. |
-| `nvcf-cli api-key generate --description="…" --expires-in=1h` | Mint both a function API key and a task API key (default) | Before invoking functions or creating tasks; run after every `init` |
+| `nvcf-cli api-key generate --description="…" --expires-in=1h` | Mint function, task and Event Ledger API keys (default) | Before invoking functions or creating tasks; run after every `init` |
 | `nvcf-cli api-key generate --for function --description="…"` | Mint a function API key only (`invoke_function` scope) | When only function invocation is needed |
 | `nvcf-cli api-key generate --for task --description="…"` | Mint a task API key only | When only task operations are needed |
 | `nvcf-cli function create --input-file=<json>` | Create function metadata in ICMS | First step of any function deploy; use `functionType: "LLM"` and `models[].llmConfig` for LLM functions |
@@ -309,7 +310,7 @@ nvcf-cli self-hosted status --watch           # live
 nvcf-cli init                                 # mint admin token (clears all saved API keys)
 nvcf-cli cluster register …                   # register cluster
 nvcf-cli cluster list-registered --nca-id=<nca-id> # list self-hosted registrations
-nvcf-cli api-key generate --description=…     # mint both function and task API keys (run after every init)
+nvcf-cli api-key generate --description=…     # mint function, task and Event Ledger API keys (run after every init)
 nvcf-cli api-key generate --for function …    # function key only
 nvcf-cli api-key generate --for task …        # task key only
 nvcf-cli function create --input-file=…       # create function

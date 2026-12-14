@@ -1,5 +1,5 @@
 {
-  "description": "Explicit include_usage=false and unknown stream options stay unchanged for streaming clients.",
+  "description": "Explicit include_usage=false becomes true upstream, unknown stream options stay, and the client gets no usage.",
   "path": "/v1/chat/completions",
   "request": {
     "model": "fn-alpha/company/model",
@@ -30,7 +30,7 @@
     ],
     "stream": true,
     "stream_options": {
-      "include_usage": false,
+      "include_usage": true,
       "continuous_usage_stats": true,
       "vendor": {
         "mode": "silent"
@@ -98,20 +98,6 @@
               "finish_reason": "stop"
             }
           ]
-        }
-      },
-      {
-        "data": {
-          "id": "chatcmpl-fidelity",
-          "object": "chat.completion.chunk",
-          "created": 1700000000,
-          "model": "fn-alpha/company/model",
-          "choices": [],
-          "usage": {
-            "prompt_tokens": 7,
-            "completion_tokens": 2,
-            "total_tokens": 9
-          }
         }
       },
       {

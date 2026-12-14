@@ -55,7 +55,14 @@ public class FunctionPredicateUtils {
             var versionId = function.getFunctionVersionId();
             var resourceCheck = access.hasResourcesScopedForFunction(id, versionId);
             return resourceCheck && (functionLevelAuthCheck || versionLevelAuthCheck);
-        }).orElseGet(() -> functionLevelAuthCheck || versionLevelAuthCheck);
+        }).orElseGet(() -> {
+            if (authentication instanceof NotaryServiceAuthenticationToken notaryToken
+                    && !isInNotaryAssertion(function,
+                                            notaryToken.getFunctionIdToFunctionVersions())) {
+                return false;
+            }
+            return functionLevelAuthCheck || versionLevelAuthCheck;
+        });
     }
 
     public static boolean privateFunctionMatch(
@@ -106,7 +113,12 @@ public class FunctionPredicateUtils {
             log.debug("Notary Service token has invalid ncaId '{}'", ncaId);
             return false;
         }
+        return isInNotaryAssertion(functionEntity, functionIdToFunctionVersions);
+    }
 
+    private static boolean isInNotaryAssertion(
+            FunctionEntity functionEntity,
+            Map<UUID, AllowedVersions> functionIdToFunctionVersions) {
         var targetFunctionId = functionEntity.getFunctionId();
         var targetFunctionVersionId = functionEntity.getFunctionVersionId();
         var versionIds = functionIdToFunctionVersions.get(targetFunctionId);

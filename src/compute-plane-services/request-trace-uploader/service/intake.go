@@ -356,12 +356,16 @@ func recordPolicy(cfg transform.Config, factory format.Factory) (string, error) 
 // keeps its transports in quarantine: they are the only copy, and sending
 // them would apply settings they were not prepared for.
 //
-// It runs at startup and again on every pass: a segment with a destination
-// in a batch that may have landed waits, its unsent destinations held from
-// batching, until that batch is done, and is then prepared again.
-func (u *Uploader) reprepareStale() error {
+// It runs at startup, on every pass and during drain intake. A segment
+// with a destination in a batch that may have landed waits, its unsent
+// destinations held from batching, until that batch is done, and is then
+// prepared again.
+func (u *Uploader) reprepareStale(ctx context.Context) error {
 	var errs []error
 	for _, b := range u.store.Batches() {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if b.State != journal.StateRetryWait || b.Receipt != nil || b.MayHaveLanded || b.Backend != u.name || !u.holdsStale(b) {
 			continue
 		}
@@ -371,23 +375,27 @@ func (u *Uploader) reprepareStale() error {
 	}
 	discarded := 0
 	for _, seg := range u.store.Segments() {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if seg.State != journal.StatePrepared || seg.Backend != u.name {
 			continue
 		}
-		stale, batched, confirmed := false, false, 0
+		stale, confirmed := false, 0
 		for _, dest := range seg.Destinations {
 			stale = stale || dest.Transport.Policy != u.prepPolicy
 			if dest.State == journal.StateConfirmed {
 				// Its batch is finished, or gone when it was fenced.
 				confirmed++
-				continue
 			}
-			batched = batched || dest.BatchID != "" || dest.State != journal.StatePrepared
 		}
-		if !stale || batched {
+		if !stale || reprepareBlocked(seg) {
 			continue
 		}
-		same, err := sameSource(filepath.Join(u.cfg.SourceDir, seg.Name), seg)
+		same, err := sameSource(ctx, filepath.Join(u.cfg.SourceDir, seg.Name), seg)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(append(errs, ctxErr)...)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("check the source of a stale transport: %w", err))
 			continue
@@ -413,11 +421,25 @@ func (u *Uploader) reprepareStale() error {
 	return errors.Join(errs...)
 }
 
+// Reprepare resets the whole segment, so every unfinished destination must
+// be prepared and outside a batch before any stale transport can be replaced.
+func reprepareBlocked(seg journal.Segment) bool {
+	for _, dest := range seg.Destinations {
+		if dest.State != journal.StateConfirmed && (dest.BatchID != "" || dest.State != journal.StatePrepared) {
+			return true
+		}
+	}
+	return false
+}
+
 // sameSource reports whether path still holds the segment's content: the
 // same size and modification time, as cleanup checks, or else the same
 // sha256. A missing file, one that is not a regular file, or other content
 // under the name is not the source.
-func sameSource(path string, seg journal.Segment) (bool, error) {
+func sameSource(ctx context.Context, path string, seg journal.Segment) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -437,7 +459,10 @@ func sameSource(path string, seg journal.Segment) (bool, error) {
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	if _, err := io.Copy(contextWriter{ctx: ctx, w: hash}, file); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	return hex.EncodeToString(hash.Sum(nil)) == seg.SHA256, nil

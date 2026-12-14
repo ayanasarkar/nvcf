@@ -423,3 +423,31 @@ Without the ConfigMap, or with the flag set to `false`, Cloud Functions uses sta
 
 See also the optional `statusByWorkerReadiness` value in
 [examples/function-samples/helmchart-samples/inference-test-sample](https://github.com/NVIDIA/nvcf/tree/main/examples/function-samples/helmchart-samples/inference-test-sample).
+
+## Instance removal
+
+When NVCA removes an instance, for example on scale-down or when a function
+version is removed, it stops the worker before the chart:
+
+1. NVCA deletes the worker Pod, `utils`. The worker stops taking requests and
+   finishes the ones in flight, while the chart still serves them.
+2. When the worker Pod is gone, NVCA deletes the chart's objects and the
+   instance namespace. The chart's Pods get their stop signal at this point.
+
+If the worker Pod is still present 15 seconds after its termination grace
+period ends, for example because its node is unreachable, NVCA removes the
+chart anyway. NVCA also removes the chart without waiting if the Kubernetes API
+rejects reading or deleting the worker Pod, for example when access is denied.
+Removal therefore takes longer while requests are in flight, by
+at most the worker Pod's grace period (120 seconds by default) plus 15
+seconds. Charts need no changes for this order.
+
+For an LLM function, the worker is the `pylon` sidecar, and its drain deadline
+follows the `worker.llmInferenceStopPause` value of the `nvca-operator` chart.
+Refer to [LLM function enablement](../self-managed/llm-function-enablement.md).
+
+With Bring Your Own Observability (BYOO), the collector and log-forwarder
+sidecars run in the worker Pod. For an LLM function they keep running through
+the `pylon` drain. For other functions they stop when NVCA deletes the worker
+Pod, so logs and telemetry from requests that the worker finishes during
+removal may not be sent.

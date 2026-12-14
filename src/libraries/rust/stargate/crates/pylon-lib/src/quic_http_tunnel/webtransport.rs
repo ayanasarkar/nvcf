@@ -101,7 +101,6 @@ async fn handle_webtransport_established_connection(
         .context("send WebTransport CONNECT response")?;
 
     serve_bidi_streams(
-        (),
         app,
         connection,
         shutdown,
@@ -110,7 +109,7 @@ async fn handle_webtransport_established_connection(
         |error| tracing::warn!(%error, "WebTransport tunnel stream failed"),
     )
     .await;
-    // Keep the CONNECT stream alive for the duration of the WebTransport loop.
+    // Keep the CONNECT stream alive until the session's streams finish.
     drop(connect_stream);
     Ok(())
 }

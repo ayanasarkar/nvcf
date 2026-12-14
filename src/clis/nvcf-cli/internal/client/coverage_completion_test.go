@@ -186,7 +186,10 @@ func TestReadAndMutationClientsPropagateTransportFailures(t *testing.T) {
 	}{
 		{"get function", func(c *Client) error { _, err := c.GetFunctionDetails(ctx, "f", "v"); return err }},
 		{"list function IDs", func(c *Client) error { _, err := c.ListFunctionIDs(ctx); return err }},
-		{"list cluster groups", func(c *Client) error { _, err := c.ListClusterGroups(ctx); return err }},
+		{"list cluster groups", func(c *Client) error {
+			_, err := c.ListClusterGroups(ctx, "http://fixture.invalid", "fixture-account", "fixture-token")
+			return err
+		}},
 		{"queue position", func(c *Client) error { _, err := c.GetQueuePosition(ctx, "r"); return err }},
 		{"function queue", func(c *Client) error { _, err := c.GetQueueDetails(ctx, "f"); return err }},
 		{"version queue", func(c *Client) error { _, err := c.GetQueueDetailsForVersion(ctx, "f", "v"); return err }},

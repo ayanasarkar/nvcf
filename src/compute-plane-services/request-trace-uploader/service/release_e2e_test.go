@@ -16,7 +16,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
 )
 
-const strandedAgain = "job failed again in a way that may have landed; it is kept for an operator"
+const strandedAgain = "job failed again in a way that may have landed; it is stranded"
 
 func stateDir(spool *uploadertest.Spool) string {
 	return filepath.Join(spool.Dir, "request-trace-uploader-state")

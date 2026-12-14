@@ -205,10 +205,13 @@ func (inv *captureInventory) export(t recordTally, now time.Time) {
 		return
 	}
 	records, states := map[[2]string]bool{}, map[string]bool{}
+	byState := map[string]int{}
 	for k, n := range t.records {
 		metrics.CaptureRecords.WithLabelValues(k[0], k[1]).Set(float64(n))
 		records[k] = true
+		byState[k[0]] += n
 	}
+	metrics.SetGroupRecords(byState)
 	for s, age := range t.oldest {
 		metrics.CaptureRecordOldestSeconds.WithLabelValues(s).Set(age.Seconds())
 		states[s] = true
@@ -236,6 +239,7 @@ func (inv *captureInventory) clear() {
 	inv.leading = false
 	metrics.InventoryLeader.Set(0)
 	metrics.CaptureRecords.Reset()
+	metrics.ClearGroupRecords()
 	metrics.CaptureRecordOldestSeconds.Reset()
 	metrics.CaptureRecordsUnrestored.Set(0)
 	metrics.InventoryScanTimestamp.Set(0)

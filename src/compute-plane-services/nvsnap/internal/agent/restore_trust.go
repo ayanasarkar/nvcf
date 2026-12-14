@@ -56,11 +56,16 @@ type restoreRecord struct {
 	Failed bool `json:"failed,omitempty"`
 }
 
-func (c *criuAutoRestorer) restoreRecordPath(uid types.UID) string {
-	return filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, string(uid)+".json")
+// restoreRecordPaths are the copies of pod uid's record (recoveryRecords).
+func (c *criuAutoRestorer) restoreRecordPaths(uid types.UID) []string {
+	return c.a.recordPaths(restoreRecords, string(uid)+".json")
 }
 
-// recordRestore writes the record of a lone restore into pod uid.
+// recordRestore writes the record of a lone restore into pod uid. The
+// restore has already happened, so the record is kept as far as it can be:
+// it fails only when the primary copy cannot be written, and it never
+// deletes a copy. An update (the restore failed) therefore never drops the
+// obligation an existing record names.
 func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error {
 	if uid == "" || strings.ContainsAny(string(uid), "/.") {
 		return fmt.Errorf("pod UID %q cannot name a record", uid)
@@ -69,47 +74,48 @@ func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error
 	if err != nil {
 		return err
 	}
-	path := c.restoreRecordPath(uid)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeRecordCopies(c.restoreRecordPaths(uid), b, 0o700, 0o600)
 }
 
 // restoredRecordOf returns the record of the lone restore the agent made
-// into pod uid, if it made one.
+// into pod uid, if it made one: the first copy that reads.
 func (c *criuAutoRestorer) restoredRecordOf(uid types.UID) (restoreRecord, bool) {
-	var rec restoreRecord
 	if uid == "" || strings.ContainsAny(string(uid), "/.") {
-		return rec, false
-	}
-	b, err := os.ReadFile(c.restoreRecordPath(uid))
-	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Checkpoint == "" || rec.Container == "" {
 		return restoreRecord{}, false
 	}
-	return rec, true
+	for _, p := range c.restoreRecordPaths(uid) {
+		var rec restoreRecord
+		b, err := os.ReadFile(p)
+		if err == nil && json.Unmarshal(b, &rec) == nil && rec.Checkpoint != "" && rec.Container != "" {
+			return rec, true
+		}
+	}
+	return restoreRecord{}, false
 }
 
 func (c *criuAutoRestorer) dropRestoreRecord(uid types.UID) {
 	if uid != "" && !strings.ContainsAny(string(uid), "/.") {
-		_ = os.Remove(c.restoreRecordPath(uid))
+		for _, p := range c.restoreRecordPaths(uid) {
+			_ = os.Remove(p)
+		}
 	}
 }
 
 // sweepRestoreRecords drops the records of pods no longer on this node.
 func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
-	ents, err := os.ReadDir(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir))
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
-		if !onNode[uid] {
-			_ = os.Remove(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, e.Name()))
+	for _, dir := range c.a.recordDirs(restoreRecords) {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if isRecordTemp(e.Name()) {
+				continue // a record being written
+			}
+			uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
+			if !onNode[uid] {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 }

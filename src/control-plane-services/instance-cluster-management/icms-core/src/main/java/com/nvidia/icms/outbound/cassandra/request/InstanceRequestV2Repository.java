@@ -37,6 +37,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -167,15 +168,33 @@ public class InstanceRequestV2Repository {
         }
     }
 
+    /**
+     * Checks current state around an ordinary acknowledgment update, without writing lifecycle
+     * state. These checks are not atomic: concurrent status writes and deletion retain the
+     * legacy upsert race semantics.
+     */
     @Observed
     public boolean updateStatusIfPendingEvaluation(InstanceRequestV2Entity entity) {
         try {
-            return instanceRequestV2Repo.updateStatusIfStateAndStatusCode(
+            var current = instanceRequestV2Repo.findById(entity.getRequestId());
+            if (current.isEmpty()
+                    || current.get().getState() != SpotInstanceRequestState.OPEN
+                    || !Objects.equals(current.get().getStatusCode(),
+                            SpotRequestStatusCode.PENDING_EVALUATION.toString())) {
+                return false;
+            }
+
+            instanceRequestV2Repo.updateAcknowledgmentStatus(
                     entity.getRequestId(), entity.getStatusCode(), entity.getStatusMessage(),
-                    entity.getStatusUpdateTime(), SpotInstanceRequestState.OPEN.name(),
-                    SpotRequestStatusCode.PENDING_EVALUATION.toString()).wasApplied();
+                    entity.getStatusUpdateTime());
+
+            return instanceRequestV2Repo.findById(entity.getRequestId())
+                    .filter(stored -> stored.getState() == SpotInstanceRequestState.OPEN
+                            && Objects.equals(stored.getStatusCode(), entity.getStatusCode())
+                            && Boolean.TRUE.equals(stored.getCheckBatchwiseInfo()))
+                    .isPresent();
         } catch (Exception exception) {
-            log.error("Failed to conditionally update request status, requestId - {}",
+            log.error("Failed to update acknowledgment request status, requestId - {}",
                     entity.getRequestId(), exception);
             throw new IcmsInternalServerException(String.format("%s , error: %s",
                     REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
@@ -185,15 +204,28 @@ public class InstanceRequestV2Repository {
     @Observed
     public boolean enableBatchwiseInfoIfOpenOrActive(String requestId) {
         try {
-            return instanceRequestV2Repo.enableBatchwiseInfoIfOpenOrActive(requestId,
-                    SpotInstanceRequestState.OPEN.name(),
-                    SpotInstanceRequestState.ACTIVE.name()).wasApplied();
+            if (instanceRequestV2Repo.findById(requestId)
+                    .filter(InstanceRequestV2Repository::isOpenOrActive).isEmpty()) {
+                return false;
+            }
+
+            instanceRequestV2Repo.enableBatchwiseInfo(requestId);
+
+            return instanceRequestV2Repo.findById(requestId)
+                    .filter(InstanceRequestV2Repository::isOpenOrActive)
+                    .filter(stored -> Boolean.TRUE.equals(stored.getCheckBatchwiseInfo()))
+                    .isPresent();
         } catch (Exception exception) {
             log.error("Failed to enable batch-wise request accounting, requestId - {}",
                     requestId, exception);
             throw new IcmsInternalServerException(String.format("%s , error: %s",
                     REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
         }
+    }
+
+    private static boolean isOpenOrActive(InstanceRequestV2Entity request) {
+        return request.getState() == SpotInstanceRequestState.OPEN
+                || request.getState() == SpotInstanceRequestState.ACTIVE;
     }
 
     @Observed

@@ -20,6 +20,7 @@ use quinn::{Connection, SendStream};
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
+use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::QuicHttpProxy;
 
@@ -30,6 +31,7 @@ pub(super) async fn handle_reverse_handshake(
     proxy: &QuicHttpProxy,
     state: &StargateState,
     task_tracker: &TaskTracker,
+    metrics: &StargateMetrics,
 ) -> Result<()> {
     let (mut quinn_send, mut quinn_recv) = connection
         .accept_bi()
@@ -125,6 +127,14 @@ pub(super) async fn handle_reverse_handshake(
         .await?;
         bail!("duplicate reverse tunnel connection for: {inference_server_id}");
     }
+    // Start the cleanup task before the ACK write, which can fail.
+    spawn_reverse_connection_cleanup(
+        task_tracker,
+        registration,
+        connection,
+        ReverseConnectionCleanupKind::Tunnel,
+        metrics,
+    );
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
@@ -135,13 +145,6 @@ pub(super) async fn handle_reverse_handshake(
     quinn_send.finish().context("finish ACK stream")?;
 
     info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
-    spawn_reverse_connection_cleanup(
-        task_tracker,
-        registration,
-        connection,
-        ReverseConnectionCleanupKind::Tunnel,
-    );
-
     Ok(())
 }
 

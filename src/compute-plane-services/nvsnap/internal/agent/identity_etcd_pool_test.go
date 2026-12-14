@@ -87,7 +87,7 @@ func TestEtcdIdentityPool_FreeSlot(t *testing.T) {
 		t.Error("the only slot is held: reported free, so the cold replica is never captured")
 	}
 	c := a.criuRestorer()
-	if got, ok := c.poolSlotForCapture(ctx, "cfg", nil); !ok || got != "cfg-s1" {
+	if got, ok, err := c.poolSlotForCapture(ctx, "cfg", cold.Namespace, nil); err != nil || !ok || got != "cfg-s1" {
 		t.Errorf("capture slot: %q %v, want cfg-s1", got, ok)
 	}
 

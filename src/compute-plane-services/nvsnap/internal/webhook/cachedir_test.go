@@ -64,12 +64,16 @@ func TestCacheEnvVars_FileOverrideAndFallback(t *testing.T) {
 	}
 
 	f := filepath.Join(t.TempDir(), "env")
-	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME={model}/x\n"), 0o644); err != nil {
+	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME={model}/x\nNETRC={cache}/.netrc\nTRITON_CACHE_DIR={cache}/t\n"+
+		"CUDA_CACHE_PATH={cache}/.nv/ComputeCache\nHF_HOME={model}/../cache/torchinductor/hf\nHF_TOKEN_PATH=/opt/nvsnap/cache/hf/token\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	m.CacheEnvFile = f
 	ov := envToMap(m.cacheEnvVars("/opt/nvsnap"))
-	if len(ov) != 2 || ov["ONLY_ME"] != "/opt/nvsnap/model/x" || ov["HOME"] != "/opt/nvsnap/cache" {
+	// HOME, any other name resolving into the cache, and a compile cache
+	// away from its place (it would not be captured) are dropped even from
+	// an operator's template: the cache is seeded into other namespaces.
+	if len(ov) != 2 || ov["ONLY_ME"] != "/opt/nvsnap/model/x" || ov["CUDA_CACHE_PATH"] != "/opt/nvsnap/cache/.nv/ComputeCache" {
 		t.Fatalf("file override = %v", ov)
 	}
 
@@ -107,7 +111,6 @@ func cacheDirPod() *corev1.Pod {
 // side re-emits (path consistency is the whole mechanism).
 func TestCacheDirEnvVars(t *testing.T) {
 	want := map[string]string{
-		"HOME":                     "/opt/nvsnap/cache",
 		"TORCHINDUCTOR_CACHE_DIR":  "/opt/nvsnap/cache/torchinductor",
 		"NIM_CACHE_PATH":           "/opt/nvsnap/model",
 		"TRITON_CACHE_DIR":         "/opt/nvsnap/cache/.triton/cache",
@@ -125,11 +128,9 @@ func TestCacheDirEnvVars(t *testing.T) {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
 	}
-	// Mandatory three (ember) must be present.
-	for _, k := range []string{"HOME", "TORCHINDUCTOR_CACHE_DIR", "NIM_CACHE_PATH"} {
-		if _, ok := got[k]; !ok {
-			t.Errorf("mandatory env %s missing", k)
-		}
+	// HOME is never the cachedir: a pod's credentials live under it.
+	if _, ok := got["HOME"]; ok {
+		t.Errorf("HOME set to %q: the cachedir would capture the pod's credentials", got["HOME"])
 	}
 }
 
@@ -141,7 +142,7 @@ func TestCacheDirCapturePatches(t *testing.T) {
 	if len(patches) == 0 {
 		t.Fatal("expected capture patches in cachedir mode")
 	}
-	var sawVol, sawMount, sawHome bool
+	var sawVol, sawMount, sawHome, sawTriton bool
 	for _, p := range patches {
 		switch {
 		case p.Path == "/spec/volumes/-":
@@ -153,8 +154,11 @@ func TestCacheDirCapturePatches(t *testing.T) {
 				sawMount = true
 			}
 		case strings.HasSuffix(p.Path, "/env/-"):
-			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "HOME" && e.Value == "/opt/nvsnap/cache" {
+			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "HOME" {
 				sawHome = true
+			}
+			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "TRITON_CACHE_DIR" && e.Value == "/opt/nvsnap/cache/.triton/cache" {
+				sawTriton = true
 			}
 		}
 	}
@@ -164,8 +168,8 @@ func TestCacheDirCapturePatches(t *testing.T) {
 	if !sawMount {
 		t.Error("missing volumeMount at /opt/nvsnap")
 	}
-	if !sawHome {
-		t.Error("missing HOME=/opt/nvsnap/cache env")
+	if sawHome || !sawTriton {
+		t.Errorf("want the compile caches in the cachedir and HOME untouched: HOME set %v, triton %v", sawHome, sawTriton)
 	}
 	// The emptyDir starts empty; NIM refuses to start when NIM_CACHE_PATH
 	// does not exist. The kubelet creates both subtrees as subPath mounts,

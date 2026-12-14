@@ -32,20 +32,26 @@ import (
 const restoredConditionReason = "Restored"
 
 // setRestoredCondition sets pod's webhook.CRIURestoredCondition True.
-func (a *Agent) setRestoredCondition(ctx context.Context, ns, pod string) error {
-	return a.setRestoredConditionReason(ctx, ns, pod, restoredConditionReason, "the agent restored the checkpoint into the pod")
+// The patch names uid: a pod of that name that is not uid is refused
+// (metadata.uid cannot change).
+func (a *Agent) setRestoredCondition(ctx context.Context, ns, pod string, uid types.UID) error {
+	return a.setRestoredConditionReason(ctx, ns, pod, uid, restoredConditionReason, "the agent restored the checkpoint into the pod")
 }
 
 // setRestoredConditionReason sets pod's webhook.CRIURestoredCondition True
 // with reason and message.
-func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod, reason, message string) error {
-	patch, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
+func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod string, uid types.UID, reason, message string) error {
+	p := map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
 		Type:               webhook.CRIURestoredCondition,
 		Status:             corev1.ConditionTrue,
 		Reason:             reason,
 		Message:            message,
 		LastTransitionTime: metav1.NewTime(time.Now()),
-	}}}})
+	}}}}
+	if uid != "" {
+		p["metadata"] = map[string]any{"uid": uid}
+	}
+	patch, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -95,7 +101,7 @@ func (c *criuAutoRestorer) considerRestoredCondition(ctx context.Context, pod *c
 		if coldStarted(pod) {
 			// Started cold in place after a failed restore: the workload's
 			// own readiness probe decides.
-			if err := c.a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, "ColdStarted",
+			if err := c.a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, pod.UID, "ColdStarted",
 				"the restore failed; the workload started cold in place and its own readiness probe decides"); err != nil {
 				log.WithError(err).Warn("cold start: cannot set the pod's restored condition; its readiness waits for its next event")
 			}
@@ -109,7 +115,7 @@ func (c *criuAutoRestorer) considerRestoredCondition(ctx context.Context, pod *c
 		if !ok {
 			return // marked restored, but not by a restore of this agent's records
 		}
-		if err := c.a.setRestoredCondition(ctx, pod.Namespace, pod.Name); err != nil {
+		if err := c.a.setRestoredCondition(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 			log.WithError(err).Warn("CRIU restore: cannot set the pod's restored condition; its readiness waits for its next event")
 			return
 		}

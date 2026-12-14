@@ -69,6 +69,12 @@ const (
 	// stores (the agent's checkpoint root plus gpushare-pods).
 	DefaultGPUShareHostRoot = "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods"
 
+	// GPUShareStoreVolume is the pod volume of its gpushare store: the
+	// per-pod stores root (subPathExpr by pod uid), or a restore
+	// placeholder's checkpoint copy. The agent reads its host path to tell
+	// a pod admitted before nvsnap's data moved.
+	GPUShareStoreVolume = gpushareStoreVolume
+
 	gpushareLibVolume   = "nvsnap-gpushare-lib"
 	gpushareStoreVolume = "nvsnap-gpushare-store"
 	gpusharePodUIDEnv   = "NVSNAP_POD_UID"

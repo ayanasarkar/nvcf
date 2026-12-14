@@ -14,7 +14,13 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 )
 
-// Client submits one job and reads its status. Submit and Status are separate
+// Client submits one job and reads its status. When lane concurrency is
+// enabled, Submit may run concurrently for different destinations. Calls
+// within one destination remain serial.
+// Submit reads file contents only from request.Transports(). Segment is
+// metadata: its source file may already have moved to quarantine when
+// another destination failed. A destination's transports are independent.
+// Submit and Status are separate
 // so a slow confirmation cannot block other jobs: an asynchronous backend
 // returns from Submit once the job exists, and the caller polls Status from a
 // shared loop.
@@ -86,6 +92,10 @@ func Classify(client Client, err error) Fault {
 // Capabilities describes one backend's contract with the service that submits
 // to it.
 type Capabilities struct {
+	// ConcurrentDestinations permits overlapping Submit calls for different
+	// destinations. Set it only after validating client and transport safety.
+	// Calls for the same destination remain serial.
+	ConcurrentDestinations bool
 	// ResubmitSafe reports whether Submit can be called again for the same
 	// segment after an unconfirmed or failed attempt without side effects
 	// beyond the intended upload.
@@ -268,6 +278,6 @@ const (
 	StatusFailed Status = "failed"
 	// StatusNotFound means the backend has no record of the job, for
 	// example because the record expired. The outcome cannot be read any
-	// more, so the job is kept for an operator.
+	// more, so the job is stranded until an automatic or operator release.
 	StatusNotFound Status = "not_found"
 )

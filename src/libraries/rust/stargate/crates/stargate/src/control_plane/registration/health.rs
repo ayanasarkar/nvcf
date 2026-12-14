@@ -63,6 +63,23 @@ impl HealthCheckHandle {
         }
     }
 
+    /// Uses `task` as the health check, for tests that need one that is slow
+    /// to stop.
+    #[cfg(test)]
+    pub(super) fn with_task(
+        quic_proxy: Arc<QuicHttpProxy>,
+        registration: Arc<RegistrationGeneration>,
+        task: OwnedTask,
+    ) -> Self {
+        let (_tx, rx) = watch::channel(HealthCheckStatus::Pending);
+        Self {
+            quic_proxy,
+            registration,
+            task,
+            rx,
+        }
+    }
+
     pub(super) async fn shutdown(self) {
         self.task.shutdown(HEALTH_CHECK_SHUTDOWN_TIMEOUT).await;
     }

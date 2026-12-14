@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Pull base image.
-FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.2.3@sha256:7416508fae39c4abe8635a8dadf87896b033d36302d5b836d0f247768b4892b4
+FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.2.4@sha256:0e764e30328b21bfb1b5ef035fb8e36cb440c70e1c6b50b61180e12063042b1b
 
 # Add the service jar
 ARG APP_JAR=app.jar

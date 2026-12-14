@@ -32,9 +32,18 @@ public record LlmInvocationConfigDto(
         @Schema(description = "ISO 8601 duration allowed for an LLM function to terminate. "
                 + "When absent, NVCF sends the configured minimum (PT1M by default) to ICMS at launch.",
                 example = "PT3M")
-        Duration terminationGracePeriodDuration) {
+        Duration terminationGracePeriodDuration,
+
+        @Nullable
+        @Valid
+        @Schema(description = "Input token rate calibration of new workers.")
+        InputRateCalibrationDto inputRateCalibration) {
 
     public LlmInvocationConfigDto(PriorityDto priority) {
-        this(priority, null);
+        this(priority, null, null);
+    }
+
+    public LlmInvocationConfigDto(PriorityDto priority, Duration terminationGracePeriodDuration) {
+        this(priority, terminationGracePeriodDuration, null);
     }
 }

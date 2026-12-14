@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -308,6 +309,91 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only the "issuer not registered" rejection marks a stack that predates an
+// issuer. Other failures must stay distinguishable so callers do not treat
+// them as an empty key list.
+func TestListAPIKeys_ServiceNotRegistered(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body          string
+		notRegistered bool
+	}{
+		{"unregistered issuer", http.StatusBadRequest, `{"detail":"Caller service not registered","status":400,"title":"Bad Request"}`, true},
+		{"other bad request", http.StatusBadRequest, `{"detail":"Invalid owner","status":400}`, false},
+		{"unauthorized", http.StatusUnauthorized, `{"title":"Unauthorized"}`, false},
+		{"server error", http.StatusInternalServerError, "upstream unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+			keys, err := NewClient(&Config{ServiceURL: srv.URL}).ListAPIKeys(context.Background())
+			require.Error(t, err)
+			assert.Nil(t, keys)
+			assert.Equal(t, tc.notRegistered, errors.Is(err, ErrServiceNotRegistered), err.Error())
+		})
+	}
+}
+
+func TestCreateAPIKeyReturnsIDAndValue(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"key-123","value":"nvapi-secret-value"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	var key *APIKey
+	debugOutput := captureStdout(t, func() {
+		var err error
+		key, err = NewClient(&Config{ServiceURL: srv.URL, ServiceID: "svc-id", Debug: true}).
+			CreateAPIKey(context.Background(), "test", time.Now().Add(time.Hour), nil)
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, "key-123", key.ID)
+	assert.Equal(t, "nvapi-secret-value", key.Value)
+	assert.Contains(t, debugOutput, "API key generation response status: 201")
+	assert.NotContains(t, debugOutput, "nvapi-secret-value", "debug output must not print the new key")
+}
+
+func TestCreateAPIKeyWithoutIDInResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"value":"nvapi-secret-value"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	key, err := NewClient(&Config{ServiceURL: srv.URL, ServiceID: "svc-id"}).
+		CreateAPIKey(context.Background(), "test", time.Now().Add(time.Hour), nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, key.ID)
+	assert.Equal(t, "nvapi-secret-value", key.Value)
+}
+
+// captureStdout returns what fn writes to stdout, where debug logging goes.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	orig := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	done := make(chan string)
+	go func() {
+		out, _ := io.ReadAll(r)
+		done <- string(out)
+	}()
+	fn()
+	require.NoError(t, w.Close())
+	return <-done
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

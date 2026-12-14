@@ -962,7 +962,8 @@ type WorkloadConfig struct {
 	// LLMInferenceStopPause is how long the inference container of an LLM
 	// container function keeps running after its pod is deleted, so it serves
 	// the requests Pylon is still draining. Pylon's drain timeout and the
-	// pod's grace period are derived from it. Zero uses the translator default.
+	// grace period of the pod that runs Pylon are derived from it, for Helm
+	// LLM functions too. Zero uses the translator default.
 	LLMInferenceStopPause time.Duration `yaml:",omitempty"`
 }
 

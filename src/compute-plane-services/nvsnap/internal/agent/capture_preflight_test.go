@@ -303,6 +303,55 @@ func TestRDMAFindingsIBVLibWarns(t *testing.T) {
 	}
 }
 
+// DEVX channel files do not block, through the production scan
+// (processFindings): a vLLM worker whose NIXL (UCX's IB transport) keeps
+// one, beside NCCL's verbs through libnvsnap_ibv.so, warns as before,
+// naming only its device file; a process that holds nothing but a DEVX
+// channel, with no libnvsnap_ibv.so, has no RDMA finding at all. A loaded
+// NCCL net plugin is named in the warning.
+func TestRDMAFindingsDEVXDoesNotBlock(t *testing.T) {
+	stubSocketProtocols(t, func(int, int) (int, error) { return unix.IPPROTO_TCP, nil })
+	proc := t.TempDir()
+	fakeRDMAProc(t, proc, 41, "VLLM::Worker_DP", map[string]string{
+		"3": "/dev/infiniband/uverbs0",
+		"4": "anon_inode:[devx_async_event]",
+		"5": "anon_inode:[infinibandevent]",
+	}, `7f0000002000-7f0000003000 r-xp 00000000 103:01 78 /opt/nvsnap/bin/libnvsnap_ibv.so
+7f0000003000-7f0000004000 r-xp 00000000 103:01 79 /usr/lib/python3/site-packages/nixl_cu12.libs/libuct_ib.so.0
+`)
+	fakeRDMAProc(t, proc, 42, "trtllm-serve", map[string]string{"3": "/dev/infiniband/uverbs1"},
+		`7f0000002000-7f0000003000 r-xp 00000000 103:01 78 /opt/nvsnap/bin/libnvsnap_ibv.so
+7f0000003000-7f0000004000 r-xp 00000000 103:01 80 /opt/hpcx/nccl_spcx/lib/libnccl-net-spcx.so
+`)
+	fakeRDMAProc(t, proc, 43, "nixl-agent", map[string]string{
+		"3": "anon_inode:[devx_async_event]",
+		"4": "anon_inode:[devx_async_cmd]",
+	}, "7f0000003000-7f0000004000 r-xp 00000000 103:01 79 /usr/lib/libuct_ib.so.0\n")
+	var fs []PreflightFinding
+	for _, f := range processFindings(proc, []int{41, 42, 43}, "w-0", "main", 1<<40) {
+		if f.Check == "rdma" {
+			fs = append(fs, f)
+		}
+	}
+	if b := blocking(fs); len(b) != 0 || len(fs) != 2 {
+		t.Fatalf("want 2 rdma warnings (processes 41, 42) and no block: %+v", fs)
+	}
+	for _, f := range fs {
+		if f.PID == 43 {
+			t.Errorf("a process holding only DEVX channel files has an RDMA finding: %+v", f)
+		}
+	}
+	if !strings.Contains(fs[0].Detail, "holds RDMA devices /dev/infiniband/uverbs0 through") {
+		t.Errorf("process 41's devices are not only its device file: %s", fs[0].Detail)
+	}
+	if strings.Contains(fs[0].Detail, "net plugin") {
+		t.Errorf("a plugin named for a process without one: %s", fs[0].Detail)
+	}
+	if !strings.Contains(fs[1].Detail, "NCCL net plugin libnccl-net-spcx.so is loaded") {
+		t.Errorf("plugin not named: %s", fs[1].Detail)
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.
@@ -413,5 +462,42 @@ func TestPidfdSocketProtocol(t *testing.T) {
 	defer func() { _ = unix.Close(mp) }()
 	if got, err := pidfdSocketProtocol(os.Getpid(), mp); err != nil || got != ipprotoMPTCP {
 		t.Errorf("MPTCP socket reads as %d, %v", got, err)
+	}
+}
+
+// M1: a pod started before nvsnap's data moved mounts its gpushare store
+// from the old checkpoint directory; the agent saves stores and opens
+// fabric sessions under the new one, which the pod does not see. Its
+// capture is refused with the reason, instead of failing or saving the
+// wrong store.
+func TestPodPreflightStoreOutsideCheckpointDir(t *testing.T) {
+	a := &Agent{config: Config{CheckpointHostDir: "/var/lib/kubelet/nvsnap/checkpoints", Webhook: WebhookConfig{CaptureLivenessBudget: 300}}}
+	pod := func(store string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w"}, Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "LD_PRELOAD", Value: webhook.GPUShareLibPath}}}},
+			Volumes: []corev1.Volume{{Name: webhook.GPUShareStoreVolume, VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: store}}}},
+		}}
+	}
+	for store, want := range map[string]bool{
+		"/var/lib/kubelet/nvsnap/checkpoints/gpushare-pods":      false,
+		"/var/lib/kubelet/nvsnap/checkpoints/abc__1/gpushare":    false, // a restore placeholder's
+		"/var/lib/kubelet//nvsnap/checkpoints/gpushare-pods/":    false,
+		"/var/lib/containerd/nvsnap-checkpoints/gpushare-pods":   true,
+		"/var/lib/containerd/nvsnap-checkpoints/abc__1/gpushare": true,
+		"/var/lib/kubelet/nvsnap/checkpoints-old/gpushare-pods":  true,
+	} {
+		fs := a.podPreflight(pod(store), "main", true)
+		if got := preflightBlocked(fs, "gpushare-store"); got != want {
+			t.Errorf("store %s: blocked=%v, want %v (%+v)", store, got, want, fs)
+		}
+		if f, _ := findingFor(fs, "gpushare-store"); want && !strings.Contains(f.Detail, "recreate") {
+			t.Errorf("store %s: detail %q does not say to recreate the pod", store, f.Detail)
+		}
+	}
+	// A pod without the store volume is not judged by it.
+	if preflightBlocked(a.podPreflight(&corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main",
+		Env: []corev1.EnvVar{{Name: "LD_PRELOAD", Value: webhook.GPUShareLibPath}}}}}}, "main", true), "gpushare-store") {
+		t.Error("a pod without a store volume was refused")
 	}
 }

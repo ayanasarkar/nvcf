@@ -77,6 +77,12 @@ func useFakeEtcd(t *testing.T, f *fakeEtcd) (opened, closed *atomic.Int32) {
 
 // idWorker is a Dynamo worker, a Deployment's replica, that registers in
 // a shared etcd.
+// sharedNamespace is the namespace of idWorker's pods: a capture reads its
+// UID before the preflight (a refusal is of that namespace).
+func sharedNamespace() *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared", UID: "shared-uid"}}
+}
+
 func idWorker(name, ip string) *corev1.Pod {
 	ctrl := true
 	return &corev1.Pod{
@@ -1180,7 +1186,7 @@ func TestCaptureGroup_IdentityRecorded(t *testing.T) {
 	other.OwnerReferences[0].UID = "rs2"
 	agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 		Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
-	kc := fake.NewSimpleClientset(leader, other, agentPod)
+	kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
 	a := idAgent(kc, true)
 	a.seedDrivers()
 	var reqs []CheckpointRequest
@@ -3109,7 +3115,7 @@ func TestCaptureGroup_WorkerNamingItsNamespace(t *testing.T) {
 			}
 			agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 				Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
-			kc := fake.NewSimpleClientset(leader, other, agentPod)
+			kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
 			a := idAgent(kc, on)
 			a.seedDrivers()
 			var reqs []CheckpointRequest

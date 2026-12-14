@@ -409,7 +409,7 @@ look / recommended action" is the first debugging step for a cluster manager.
 | `create_container_error` | Kubelet reports CreateContainerError / CreateContainerConfigError; the container spec cannot be realized. Not zero-initialized, so it only appears once observed. | Cluster manager | Check pod events for the exact message. Typical causes: a referenced ConfigMap/Secret or volume mount is missing, or an invalid device/runtime request on the node. |
 | `no_capacity` | Pod stays Pending and unscheduled past `PodScheduledThreshold` (no node with the requested GPU/resources). | Cluster manager | Confirm GPU nodes of the requested type are Ready and have free capacity. Check taints, node selectors, and the scheduler (`SchedulerWorkloadCount`). Scale the node pool or free workers. |
 | `admission_error` | The API server rejects the pod at admission (webhook/quota/policy denial). | Cluster manager | Read the admission rejection in pod events. Check admission webhooks, ResourceQuota, LimitRange, and PodSecurity/network policies in the target namespace. |
-| `shared_storage` | The miniservice/helm workload fails provisioning or mounting shared (SMB/read) storage. | Cluster manager | Verify the SMB CSI driver is healthy and the share/credentials are valid. Check PVC and pod events for mount errors. |
+| `shared_storage` | The miniservice/helm workload fails provisioning or mounting shared (SMB/read) storage, or the `nvcf-smb-server` pod is deleted, stops, or stays not ready for more than 5 minutes after storage was ready. | Cluster manager | Verify the SMB CSI driver is healthy and the share/credentials are valid. Check PVC and pod events for mount errors. Check the StorageRequest `SMBServerReady` condition and `SMBServerNotReady` events for the SMB container's last exit code. |
 | `persistent_storage` | Internal persistent-storage (PVC) provisioning or attach fails. | Cluster manager | Check the storage class, provisioner health, and PVC binding state. Look for attach/detach errors in pod and PV events. |
 | `degraded_worker` | A Running pod is detected unhealthy/degraded by `IsPodDegraded` (for example a GPU/node fault) after start. | Cluster manager | Inspect node health and GPU state (XID errors, NVLink). Cordon and remediate the node. If `autoPurgeDegradedWorkers` is off, the workload is left for manual handling. |
 | `not_found` | The expected pod/miniservice for an active request no longer exists (deleted out from under NVCA). | Cluster manager | Usually a manual delete or an external controller/GC removed the workload. Correlate with `nvca_orphaned_resource_cleanup_total` and cluster audit logs. |
@@ -561,6 +561,30 @@ sum(rate(nvca_k8s_api_failure_total[5m])) /
 
 # Alert on high API failure rate
 rate(nvca_k8s_api_failure_total[5m]) > 0.1
+```
+
+---
+
+### `nvca_instance_pod_reads_total`
+
+Type: Counter
+
+Description: Total number of Pod instance reads by the instance status loop. With the `InstancePodCacheReads` feature flag enabled (it is disabled by default), the loop reads each Pod instance from the informer cache. It reads the Pod live from the API server only when the cache does not have it, before it reports a changed state or a periodic status or purges the Pod, again just before it deletes a Pod it purges, and about every 2 minutes. The Pod of an instance already reported terminated is expected to be gone, so when the cache does not have it, the loop reads it live only before a periodic status and about every 2 minutes. Live reads also count in `nvca_k8s_api_success_total` and `nvca_k8s_api_failure_total` with `resource="pod"`. With the flag disabled, every read is live and this counter stays at zero.
+
+Labels:
+
+- `source` - `cache` (informer cache), `miss` (live read of a Pod the cache did not have, including the periodic reads of an instance already reported terminated, which return `notfound`), `confirm` (live read before acting on a change or purge seen in the cache), `heartbeat` (live read before the periodic report of an unchanged state), `refresh` (periodic live read of a Pod served from the cache), or `purge` (live read just before deleting a Pod the loop purges)
+- `result` - `found`, `notfound`, or `error`
+
+Usage:
+
+```promql
+# Live Pod reads per second, by source
+sum by (source) (rate(nvca_instance_pod_reads_total{source!="cache"}[5m]))
+
+# Live reads per cache read
+sum(rate(nvca_instance_pod_reads_total{source!="cache"}[5m])) /
+sum(rate(nvca_instance_pod_reads_total{source="cache"}[5m]))
 ```
 
 ---

@@ -156,6 +156,7 @@ binary.
 | `NVSNAP_AGENT_AUTH_MODE` |  | cmd/agent/main.go |
 | `NVSNAP_AGENT_TOKEN` | yes | cmd/agent/main.go, cmd/nvsnap-mount-prep/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_AGENT_URL` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_ALLOW_DATA_ON_IMAGE_FS` | yes | cmd/agent/main.go |
 | `NVSNAP_ALLOW_EMPTY_STATE` |  | cmd/nvsnap-l2-wait/main.go |
 | `NVSNAP_ALLOW_WHOLE_ROOTFS` |  | cmd/agent/main.go |
 | `NVSNAP_CACHEDIR_ENV_FILE` |  | cmd/agent/main.go |
@@ -164,13 +165,15 @@ binary.
 | `NVSNAP_CAPTURE_PLAN` |  | cmd/agent/capture_write.go |
 | `NVSNAP_CATALOG_URL` | yes | cmd/agent/main.go |
 | `NVSNAP_CHECKPOINT_HASH` |  | cmd/nvsnap-l2-wait/main.go |
-| `NVSNAP_CHECKPOINT_HOST_PATH` |  | internal/cuda/checkpoint.go |
+| `NVSNAP_CHECKPOINT_HOST_PATH` | yes | internal/cuda/checkpoint.go |
 | `NVSNAP_CRIU_CAPTURE_OPT_IN` | yes | cmd/agent/main.go |
 | `NVSNAP_CRIU_V2` |  | internal/agent/checkpoint_v2.go |
 | `NVSNAP_DEFAULT_CAPTURE_PATH` | yes | internal/agent/checkpoint.go, internal/agent/nim_backend.go |
 | `NVSNAP_DISABLE_CUDA` |  | internal/agent/checkpoint.go |
 | `NVSNAP_FSSTORE_PATH` |  | cmd/agent/main.go |
 | `NVSNAP_GPUSHARE_RESUME_DIAG` |  | internal/agent/gpushare.go |
+| `NVSNAP_IMAGE_STORAGE_DIR` | yes | cmd/agent/main.go |
+| `NVSNAP_KUBELET_ROOT_DIR` |  | cmd/agent/main.go |
 | `NVSNAP_L2_FETCH_WORKERS` |  | internal/agent/l2_copy.go |
 | `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_SNAPSHOT_CLASS` | yes | cmd/agent/main.go |
@@ -190,10 +193,12 @@ binary.
 | `NVSNAP_PREP_DEADLINE` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_MOUNTS` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_POLL` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_PREVIOUS_CHECKPOINT_DIRS` | yes | cmd/agent/main.go |
 | `NVSNAP_PREWARM` |  | cmd/agent/main.go, cmd/nvsnap-helper/main.go, cmd/nvsnap-rootfs-restore/prewarm.go |
 | `NVSNAP_PREWARM_DIR` |  | cmd/nvsnap-rootfs-restore/main.go |
 | `NVSNAP_RAILS_IMAGE` |  | cmd/agent/main.go |
 | `NVSNAP_RAILS_NAMESPACE` |  | cmd/agent/main.go |
+| `NVSNAP_RECORD_DIR` | yes | cmd/agent/main.go |
 | `NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES` |  | internal/agent/replay_mounts.go |
 | `NVSNAP_REPLAY_MOUNTS` |  | internal/agent/replay_mounts.go |
 | `NVSNAP_REPLICATION_HOME_BUCKET` | yes | cmd/agent/main.go |
@@ -229,6 +234,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 |---|---|---|
 | `/metrics` | GET | `metrics.Handler()` |
 | `/health` | GET | `healthHandler` |
+| `/ready` | GET | `readyHandler`: Readiness: a running agent is ready. |
 | `/v1/checkpoint` | POST | `checkpointHandler` |
 | `/v1/gpushare/group-checkpoint` | POST | `groupCheckpointHandler`: Multi-node gpushare: a group checkpoint drives one fabric session; the fabric routes serve this node's pods in a session to that driver. |
 | `/v1/gpushare/fabric/{session}/{namespace}/{pod}` | GET | `fabricStateHandler` |

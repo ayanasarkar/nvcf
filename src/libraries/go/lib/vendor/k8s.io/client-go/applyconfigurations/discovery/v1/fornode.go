@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -23,7 +20,10 @@ package v1
 
 // ForNodeApplyConfiguration represents a declarative configuration of the ForNode type for use
 // with apply.
+//
+// ForNode provides information about which nodes should consume this endpoint.
 type ForNodeApplyConfiguration struct {
+	// name represents the name of the node.
 	Name *string `json:"name,omitempty"`
 }
 

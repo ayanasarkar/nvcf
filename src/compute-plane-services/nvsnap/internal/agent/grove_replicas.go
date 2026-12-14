@@ -192,6 +192,18 @@ func (a *Agent) sharedCompanionsReason(ctx context.Context, pod *corev1.Pod, pod
 	if err != nil {
 		return "", fmt.Errorf("read the namespace's Grove scaling groups: %w", err)
 	}
+	if n <= 1 {
+		if pods == nil {
+			list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return "", fmt.Errorf("list the namespace's pods: %w", err)
+			}
+			pods = list.Items
+		}
+		if other := gpuPodOutsideGrove(pods); other != "" {
+			return fmt.Sprintf("GPU pod %s of the namespace is of no Grove scaling group (a PodClique of its own, a prefill worker, say) and may use the same companions; a group capture or restore of this instance would stop or restore what it uses", other), nil
+		}
+	}
 	if n > 1 {
 		return fmt.Sprintf("the namespace runs %d Grove scaling group replicas, which share their companions (etcd, NATS, frontend); a group capture or restore of one would stop or restore what the others use", n), nil
 	}
@@ -327,6 +339,28 @@ func (a *Agent) namespaceSharesCompanions(ctx context.Context, ns string, pods [
 	}
 	if n > 1 {
 		return fmt.Sprintf("the namespace runs %d Grove scaling group replicas, which share their companions", n)
+	}
+	if n == 1 {
+		if other := gpuPodOutsideGrove(pods); other != "" {
+			return fmt.Sprintf("GPU pod %s of the namespace is of no Grove scaling group and may share the companions with its Grove instance", other)
+		}
+	}
+	return ""
+}
+
+// gpuPodOutsideGrove names a GPU pod of pods that is of no Grove scaling
+// group and has not ended, or "". Grove runs a PodClique of its own (a
+// disaggregated graph's prefill workers, say) outside any scaling group,
+// so the scaling groups' replicas do not count it, yet it reaches the
+// namespace's frontend, etcd and NATS as the scaling group's ranks do. One
+// being deleted counts: its engine may still use them.
+func gpuPodOutsideGrove(pods []corev1.Pod) string {
+	for i := range pods {
+		p := &pods[i]
+		if groveInstance(p) != "" || !requestsGPU(p) || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		return p.Name
 	}
 	return ""
 }

@@ -64,6 +64,8 @@ Webflux/Reactive:
 ## Features
 
 - **Common metrics tags** – Adds env, host_id, host_dc to all metrics via `MeterRegistryCustomizer`
+- **Logback metrics across refreshes** – Restores the `LogbackMetrics` filters when a Spring Cloud context
+  refresh re-initializes logging, so `logback.events` keeps counting
 - **Filtered log stack traces** – Logback configuration that filters noisy stack trace elements
   (Spring, Reactor, Netty, reflection, etc.) via `StackFilteringThrowableConverter`. Loaded by
   `LogbackEnvironmentPostProcessor` at startup.

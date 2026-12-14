@@ -88,7 +88,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	}
 
 	// The next deployment still captures the configuration again.
-	if !c.groupRecaptures(ctx, get("gone")) {
+	if again, err := c.groupRecaptures(ctx, get("gone"), ""); err != nil || !again {
 		t.Error("an abandoned capture is no longer captured again")
 	}
 	// nvsnap-server shows it as abandoned, with its reason, and admission

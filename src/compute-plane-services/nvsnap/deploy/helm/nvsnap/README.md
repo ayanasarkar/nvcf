@@ -20,6 +20,7 @@ documented in [values.yaml](values.yaml); what the components do is in
 | `agent-token-secret.yaml` | The agent API token | `agent.auth.enabled` |
 | `agent-servicemonitor.yaml` | Agent scrape config | `agent.enabled` and `agent.metrics.serviceMonitor.enabled` (`auto`: when the ServiceMonitor CRD exists) |
 | `prometheus-rules.yaml` | Agent alert rules | `agent.enabled` and `agent.metrics.prometheusRule.enabled` (`auto`: when the PrometheusRule CRD exists) |
+| `prometheus-rules.yaml` (`nvsnap-health`) | Agent health alerts (`files/prometheus-rules-health.yaml`) | as above |
 | `server.yaml` | The server Deployment, Service, RBAC and, with `server.persistence.enabled`, the catalog PVC and its mount | `server.enabled` |
 | `nvsnapfunction-crd.yaml` | The `NvsnapFunction` CRD and a ClusterRole for it | `server.enabled` |
 | `webhook.yaml` | The webhook Service, certificate and, with `webhook.inject`, the MutatingWebhookConfiguration | `webhook.enabled` |

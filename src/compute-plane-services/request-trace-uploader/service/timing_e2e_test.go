@@ -39,9 +39,10 @@ func TestEachStageOfTheExportPathIsTimed(t *testing.T) {
 	)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	metrics := newMetrics(t)
 	uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics}, nil)

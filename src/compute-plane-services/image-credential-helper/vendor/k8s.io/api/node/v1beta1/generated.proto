@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -62,6 +59,10 @@ message RuntimeClass {
   // in a pod.
   // The handler must be lowercase, conform to the DNS Label (RFC 1123) requirements,
   // and is immutable.
+  // +required
+  // +k8s:alpha(since: "1.36")=+k8s:format="k8s-short-name"
+  // +k8s:alpha(since: "1.36")=+k8s:immutable
+  // +k8s:alpha(since: "1.36")=+k8s:required
   optional string handler = 2;
 
   // overhead represents the resource overhead associated with running a pod for a

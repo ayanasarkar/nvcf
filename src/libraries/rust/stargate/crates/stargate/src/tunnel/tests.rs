@@ -2138,6 +2138,51 @@ async fn await_reverse_connection_ignores_closed_generation_connection() {
     );
 }
 
+// Shutdown can close a tunnel before its registration retires, so the
+// LocallyClosed skip is what keeps restarts out of the close counter.
+#[tokio::test]
+async fn reverse_tunnel_close_started_by_stargate_is_not_counted() {
+    install_crypto_provider();
+    let backend_url =
+        spawn_mock_backend(Router::new().route("/health", get(|| async { "ok" }))).await;
+    let state = Arc::new(StargateState::new());
+    let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
+    let generation = registration.generation();
+    let proxy = test_quic_proxy(TunnelTransportProtocol::RawQuic);
+    let (runtime, _failures) = CriticalTaskGroup::new("stargate test");
+    let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
+    let addr = proxy
+        .start_reverse_listener(
+            state,
+            runtime.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            metrics.clone(),
+        )
+        .await
+        .expect("reverse listener should start");
+    let _owner = own_reverse_registration(proxy.clone(), &registration);
+    let handle = connect_reverse_tunnel(addr, &backend_url).await;
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+
+    raw_connection(&generation, 0).close(0u32.into(), b"local close");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while generation.tunnel_connections().connection_set().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cleanup should remove the closed connection");
+    assert_eq!(metrics.reverse_tunnel_closes_total().get(), 0);
+
+    handle.shutdown().await;
+    runtime.begin_shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverse_tunnel_works_with_secure_client_and_provided_cert() {
     let app = Router::new().route("/health", get(|| async { (StatusCode::OK, "ok") }));

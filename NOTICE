@@ -370,7 +370,6 @@ The following third-party licenses are included in this repository:
     src/libraries/go/lib/vendor/github.com/go-openapi/jsonreference/LICENSE
     src/libraries/go/lib/vendor/github.com/go-openapi/swag/LICENSE
     src/libraries/go/lib/vendor/github.com/go-viper/mapstructure/v2/LICENSE
-    src/libraries/go/lib/vendor/github.com/gogo/protobuf/LICENSE
     src/libraries/go/lib/vendor/github.com/golang-jwt/jwt/v5/LICENSE
     src/libraries/go/lib/vendor/github.com/google/gnostic-models/LICENSE
     src/libraries/go/lib/vendor/github.com/google/go-containerregistry/LICENSE
@@ -402,7 +401,6 @@ The following third-party licenses are included in this repository:
     src/libraries/go/lib/vendor/github.com/openzipkin/zipkin-go/LICENSE
     src/libraries/go/lib/vendor/github.com/pbnjay/memory/LICENSE
     src/libraries/go/lib/vendor/github.com/pelletier/go-toml/v2/LICENSE
-    src/libraries/go/lib/vendor/github.com/pkg/errors/LICENSE
     src/libraries/go/lib/vendor/github.com/pmezard/go-difflib/LICENSE
     src/libraries/go/lib/vendor/github.com/prometheus/client_golang/internal/github.com/golang/gddo/LICENSE
     src/libraries/go/lib/vendor/github.com/prometheus/client_golang/LICENSE

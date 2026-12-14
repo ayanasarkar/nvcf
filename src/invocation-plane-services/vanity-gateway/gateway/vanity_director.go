@@ -291,7 +291,9 @@ type ProblemDetails struct {
 func newGatewayReverseProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Director: func(request *http.Request) {
-			// already directed, needed to be able to error
+			// Already directed; drop client host overrides that upstream would route on.
+			request.Header.Del("Forwarded")
+			request.Header.Del("X-Forwarded-Host")
 		},
 		FlushInterval:  -1,
 		BufferPool:     pool.ByteSlice,

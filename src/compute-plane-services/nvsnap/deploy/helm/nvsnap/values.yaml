@@ -194,8 +194,9 @@ agent:
   # enabled with mode required; not with modelVolume.
   nodeModelCache:
     enabled: false
-    # Host directory of the cache, on the node's local disk (NVMe).
-    root: /var/lib/containers/nvsnap-model-cache
+    # Host directory of the cache. Empty = <agent.dataRoot>/model-cache; set
+    # it only to keep an existing cluster's path.
+    root: ""
     # Most of root's filesystem the cache may use, in percent. 10% of the
     # filesystem always stays free.
     maxPercent: 30
@@ -257,8 +258,9 @@ agent:
   # Restore replays the env stamped in each capture's manifest (the SoT),
   # so edits only affect FUTURE captures. Mirrors the agent's built-in
   # default; an unreadable/empty file falls back to that default.
+  # Only compile caches point into {cache}; the agent drops HOME and any
+  # other name pointed there, as the cache is seeded into other namespaces.
   cacheEnvTemplate: |
-    HOME={cache}
     TORCHINDUCTOR_CACHE_DIR={cache}/torchinductor
     TRITON_CACHE_DIR={cache}/.triton/cache
     VLLM_CACHE_ROOT={cache}/.cache/vllm
@@ -268,12 +270,43 @@ agent:
     HF_HOME={model}
 
   # Container runtime. The agent probes the socket it is given and the
-  # well-known paths, so a CRI-O cluster needs only the hostPaths below
-  # pointed at CRI-O (containerdSock: /run/crio/crio.sock,
-  # containerdStorage: /var/lib/containers/storage, and the nvsnap-*
-  # directories under a path that exists on the node). `runtime` is
-  # informational.
+  # well-known paths, so a CRI-O cluster needs only the two runtime
+  # hostPaths below pointed at CRI-O (containerdSock: /run/crio/crio.sock,
+  # containerdStorage: /var/lib/containers/storage); nvsnap's own data
+  # directories derive from dataRoot and need no change
+  # (../examples/values-crio.yaml). `runtime` is informational.
   runtime: containerd
+
+  # Node directory every nvsnap data directory derives from: checkpoints,
+  # cache, models, overlays, staging and model-cache under it. Required,
+  # with no default, so that an upgrade never moves a cluster's bulk data by
+  # itself. Before setting it, check the nodes' disks (findmnt; see
+  # docs/operate/INSTALL.md, "Node data paths"): it must not be on the
+  # runtime's image filesystem (/var/lib/containerd, /var/lib/containers),
+  # where image pulls and nvsnap's writes would share one disk and filling it
+  # (a restore copies hundreds of GB) puts the node in DiskPressure, which
+  # evicts the agent; and it should be on the node's large local disk.
+  # /var/lib/kubelet/nvsnap keeps it on the kubelet volume; a dedicated local
+  # NVMe mount is better where the kubelet volume is a small boot disk. The
+  # hostPaths.* data keys and nodeModelCache.root override one path each;
+  # when all are set, dataRoot is not needed. Changing where data lives on a
+  # running cluster orphans what the old paths hold: see "Moving data" in
+  # the same document.
+  dataRoot: ""
+  # Escape hatch for dev setups only. False: the chart refuses a dataRoot
+  # under the image storage, and the agent stays not ready, running nothing,
+  # while a data directory is on the image filesystem of a node whose
+  # kubelet volume is a separate filesystem (metric
+  # nvsnap_agent_data_fs_check). True lets both through.
+  allowDataOnImageFs: false
+  # Earlier checkpoint directories (host paths) of this cluster, when a
+  # move of agent.dataRoot or hostPaths.checkpoints left them behind. Each
+  # is mounted read-write: every record startup recovery reads (pod holds,
+  # capture markers, restore records) is written there too, so an agent
+  # rolled back to it finds them, and at startup the agent reads those an
+  # earlier run left there. The previous chart default,
+  # /var/lib/containerd/nvsnap-checkpoints, is always included.
+  previousCheckpointDirs: []
 
   image:
     registry: ""              # falls back to nvsnap.imageRegistry
@@ -369,25 +402,26 @@ agent:
     token: ""
 
   hostPaths:
-    checkpoints: /var/lib/containerd/nvsnap-checkpoints
-    containerdSock: /run/containerd/containerd.sock
-    containerdStorage: /var/lib/containerd
+    # nvsnap data directories. Empty = derived from agent.dataRoot
+    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models). Set one
+    # only to keep an existing cluster's path; one under /var/lib/containerd,
+    # /var/lib/containers or containerdStorage fails the render, and one on
+    # the image filesystem of a node stops the agent becoming ready (see
+    # agent.dataRoot and allowDataOnImageFs).
+    checkpoints: ""
     # Bind root for completed model volumes (agent.modelVolume); Bidirectional
     # in the agent at the same path.
-    nvsnapModels: /var/lib/containerd/nvsnap-models
-    # Cache, staging and overlays sit under the containerd root on purpose.
-    # They are the bulk writers (a 70B cachedir capture is about 130 GB), and
-    # on many GPU nodes /var/lib is a network-backed boot volume while
-    # containerd lives on instance-local NVMe. Writing captures to the boot
-    # volume is slow and a node-stability risk, since filling the root disk
-    # triggers kubelet disk pressure. Keeping these on containerd's filesystem also puts source and
-    # destination on one filesystem, which is what makes reflink possible.
-    # Override per-cluster if containerd is not on the fastest local disk.
-    nvsnapCache: /var/lib/containerd/nvsnap-cache
-    nvsnapStaging: /var/lib/containerd/nvsnap-staging
-    # Same reasoning, plus overlayfs needs an upperdir on a filesystem with
-    # d_type support -- containerd's own snapshotter filesystem qualifies.
-    nvsnapOverlays: /var/lib/containerd/nvsnap-overlays
+    nvsnapModels: ""
+    nvsnapCache: ""
+    nvsnapStaging: ""
+    # overlayfs needs an upperdir on a filesystem with d_type support; the
+    # kubelet volume (ext4 or xfs) qualifies.
+    nvsnapOverlays: ""
+    # Container runtime paths, not nvsnap data: the runtime socket, and the
+    # runtime's image storage, which the agent reads and which its data must
+    # never share a filesystem with (/var/lib/containers/storage on CRI-O).
+    containerdSock: /run/containerd/containerd.sock
+    containerdStorage: /var/lib/containerd
     nvidiaRun: /run/nvidia
     hostUsr: /usr
 
@@ -520,12 +554,16 @@ agent:
     # Empty = the agent's default "/var/lib/containerd/nvsnap-bundle"
     # (internal/webhook/bundle_mount.go DefaultHostBundleRoot). Helm
     # threads the value into the nvsnap-bundle-stage initContainer, the
-    # host-bundle volume and the agent's flag.
-    # Restore-bundle staging. Same reasoning as agent.hostPaths above: this is
-    # a bulk path on the restore side, so it belongs on containerd's local
-    # disk rather than the boot volume. Set explicitly (not left empty) so the
-    # chart passes --webhook-host-bundle-root and the agent, the DaemonSet
-    # mount and the webhook-injected function-pod mounts all agree on one path.
+    # host-bundle volume and the agent's flag. Set explicitly (not left
+    # empty) so the chart passes --webhook-host-bundle-root and the agent,
+    # the DaemonSet mount and the webhook-injected function-pod mounts all
+    # agree on one path.
+    #
+    # Not derived from agent.dataRoot: the bundle is the tools (CRIU, the
+    # gpushare library, the helper), small next to checkpoints and caches,
+    # and running restored pods and companions mount its versions by this
+    # path, so moving it would buy little disk headroom for a rollout risk. On a CRI-O
+    # node this directory is on the root filesystem, not the image volume.
     hostBundleRoot: "/var/lib/containerd/nvsnap-bundle"
 
   # Opt-in cross-cluster replication of cachedir captures to a managed
@@ -573,12 +611,22 @@ agent:
     # decision (every alert is "info" until then). A cluster whose
     # collector evaluates no PrometheusRules (an OpenTelemetry collector,
     # deploy/stacks/observability) gets no NvSnap alerts from this: load
-    # files/prometheus-rules.yaml into its rule evaluator instead.
+    # files/prometheus-rules.yaml and files/prometheus-rules-health.yaml
+    # into its rule evaluator instead.
     prometheusRule:
       enabled: auto
       namespace: monitoring
       labels:
         release: prometheus-agent
+      # The health alerts (files/prometheus-rules-health.yaml: harm to
+      # workloads, no CRIU capture in 24 h, missing harm or record series,
+      # long capture holds) always render with these rules, as a second
+      # PrometheusRule, nvsnap-health, with the same namespace and labels.
+      # Their severity and routing are placeholders (<SRE: severity>) for
+      # NVCF SRE to set. NvsnapHarmMetricMissing fires when agents are
+      # scraped but none exports nvsnap_harm_events_total (every agent runs
+      # a bundle without it); in a mixed fleet, one agent exporting it keeps
+      # the alert quiet.
     # A Grafana dashboard of the history, as a ConfigMap labelled for the
     # Grafana dashboard sidecar (grafana_dashboard: "1").
     dashboard:
@@ -625,8 +673,12 @@ agent:
     fetch:
       cpu: "32"
       memory: 64Gi
-    # Share of the checkpoint filesystem a copy must leave free.
-    keepFreePercent: 10
+    # Share of the checkpoint filesystem a copy must leave free, in
+    # percent. The checkpoint directory is on the kubelet volume (nodefs,
+    # agent.dataRoot), where the kubelet evicts pods once less than 10% is
+    # free (its default nodefs.available hard threshold): a copy that left
+    # only 10% put the node at that line. 20, as captureDiskKeepPercent.
+    keepFreePercent: 20
     # How a rails pod gets its node's RDMA NICs. "claim": every NIC,
     # through DRA (deviceClass). "host": none claimed; it runs in the
     # host's network namespace, privileged, on `devices`. For clusters

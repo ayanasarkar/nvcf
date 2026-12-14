@@ -39,7 +39,7 @@ query parameters, response fields, and producer interfaces.
 
 ## Authorization
 
-Self-hosted NVCF uses four bearer credential types:
+Self-hosted NVCF uses five bearer credential types:
 
 | Credential | CLI source | Typical use |
 | --- | --- | --- |
@@ -47,8 +47,9 @@ Self-hosted NVCF uses four bearer credential types:
 | `NVCF_API_KEY` | `nvcf-cli api-key generate` | Default CLI credential for function invocation, function discovery, and queue status |
 | `NVCF_NVCT_API_KEY` | `nvcf-cli api-key generate` | Credential for task commands (`task create`, `task list`, etc.) |
 | `EVENT_LEDGER_API_KEY` | `nvcf-cli api-key generate --for event-ledger` | Credential for Event Ledger read commands and v3 read endpoints |
+| `NVCF_ICMS_API_KEY` | `nvcf-cli api-key generate --for icms` | Credential for `cluster list` against ICMS |
 
-All four credential types are sent as bearer credentials:
+All five credential types are sent as bearer credentials:
 
 ```bash
 Authorization: Bearer <credential>

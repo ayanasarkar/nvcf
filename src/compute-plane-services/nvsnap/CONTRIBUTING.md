@@ -88,7 +88,7 @@ File an issue with:
 - Agent image tag: `kubectl -n nvsnap-system get ds nvsnap-agent -o jsonpath='{.spec.template.spec.containers[0].image}'`
 - Workload (vLLM, SGLang, NIM, etc.), model, and GPU count
 - Agent log: `kubectl -n nvsnap-system logs ds/nvsnap-agent`
-- CRIU log if relevant: `dump.log` in the checkpoint's directory on the GPU node (`agent.hostPaths.checkpoints`, default `/var/lib/containerd/nvsnap-checkpoints/<checkpoint-id>/`)
+- CRIU log if relevant: `dump.log` in the checkpoint's directory on the GPU node (`<agent.dataRoot>/checkpoints/<checkpoint-id>/`, or `agent.hostPaths.checkpoints` where set)
 
 ## License
 

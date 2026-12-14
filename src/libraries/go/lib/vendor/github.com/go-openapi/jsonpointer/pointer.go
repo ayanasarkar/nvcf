@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2013 sigu-399 ( https://github.com/sigu-399 )
 //
 // Licensed under the Apache License, Version 2.0 (the "License");

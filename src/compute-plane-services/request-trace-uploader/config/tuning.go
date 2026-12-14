@@ -14,6 +14,11 @@ import (
 // spool budget with a restart instead of a new build. Each default is the
 // value the uploader used before the setting existed.
 const (
+	// EnvLaneConcurrency bounds destinations uploading concurrently per pod.
+	EnvLaneConcurrency     = "REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY"
+	DefaultLaneConcurrency = 1
+	MaxLaneConcurrency     = 16
+
 	// EnvCreatesPerMinute is the per-pod budget for creating backend jobs.
 	EnvCreatesPerMinute = "REQUEST_TRACE_UPLOADER_CREATES_PER_MINUTE"
 	// EnvCreateBurst is how many creates may start back to back once the

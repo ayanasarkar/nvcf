@@ -18,10 +18,13 @@ package com.nvidia.icms.inbound.rest.controllers.nvca;
 
 import static org.springframework.http.MediaType.APPLICATION_JSON_VALUE;
 
+import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UnprocessableEntityException;
 import com.nvidia.icms.inbound.rest.model.nvca.ClusterCreationRequest;
 import com.nvidia.icms.inbound.rest.model.nvca.ClusterCreationResponse;
 import com.nvidia.icms.inbound.rest.model.nvca.ClusterUpdateRequest;
 import com.nvidia.icms.inbound.rest.model.nvca.GetClusterResponse;
+import com.nvidia.icms.outbound.apikeys.model.ApiKeyValidationResult;
 import com.nvidia.icms.service.ClusterManagementService;
 import com.nvidia.icms.util.audit.AuditUtils;
 import io.swagger.v3.oas.annotations.Operation;
@@ -35,7 +38,12 @@ import java.util.List;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.oauth2.core.DefaultOAuth2AuthenticatedPrincipal;
+import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -52,6 +60,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping(path = {"/v1/accounts/", "/v1/si/accounts/"}, produces = APPLICATION_JSON_VALUE)
 public class NvcaAccountController {
 
+    private static final String MESG_ACCOUNT_ID_MISMATCH =
+            "Invalid request: nca_id '%s' in bearer token does not match the one in path '%s'";
+    private static final String MESG_UNSUPPORTED_AUTH_OR_BAD_API_KEY_POLICY =
+            "Invalid request: Unsupported Authentication class type '%s' or " +
+                    "ApiKeyValidationResult object was not found.";
     @Autowired
     private ClusterManagementService clusterManagementService;
 
@@ -78,10 +91,12 @@ public class NvcaAccountController {
             ))
     public ClusterCreationResponse createCluster(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
             @Valid @RequestBody ClusterCreationRequest clusterCreationRequest) {
+        assertAccountIdFromPathMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         return clusterManagementService.clusterCreation(clusterCreationRequest, ncaId, auditProps);
     }
@@ -104,12 +119,14 @@ public class NvcaAccountController {
             })
     public GetClusterResponse getClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
             @Schema(description = "Cluster ID")
             @PathVariable("clusterId")
             String clusterId) {
+        assertAccountIdFromPathMatches(ncaId, authentication);
         return clusterManagementService.getCluster(ncaId, clusterId);
     }
 
@@ -130,9 +147,11 @@ public class NvcaAccountController {
             })
     public String getClusterVersion(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId) {
+        assertAccountIdFromPathMatches(ncaId, authentication);
         return clusterManagementService.getClusterVersion(ncaId);
     }
 
@@ -154,6 +173,7 @@ public class NvcaAccountController {
             })
     public List<GetClusterResponse> getClusters(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -170,6 +190,7 @@ public class NvcaAccountController {
                     deprecated = true)
             @RequestParam(name = "includeGfnInAuthorizedClusters", required = false)
             Boolean includeGfnInAuthorizedClusters) {
+        assertAccountIdFromPathMatches(ncaId, authentication);
         // Honour the legacy param name only when the current one is absent, and keep passing null
         // through untouched when neither is supplied so behaviour is unchanged for existing callers.
         Boolean includeNonByoc = includeNonByocInAuthorizedClusters;
@@ -196,6 +217,7 @@ public class NvcaAccountController {
             })
     public void deleteClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -203,6 +225,7 @@ public class NvcaAccountController {
             @PathVariable("clusterId")
             String clusterId) {
 
+        assertAccountIdFromPathMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         clusterManagementService.deleteCluster(ncaId, clusterId, auditProps);
     }
@@ -231,6 +254,7 @@ public class NvcaAccountController {
             ))
     public void updateClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -239,8 +263,35 @@ public class NvcaAccountController {
             String clusterId,
             @Valid @RequestBody ClusterUpdateRequest clusterUpdateRequest) {
 
+        assertAccountIdFromPathMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         clusterManagementService.updateCluster(clusterUpdateRequest, ncaId, clusterId, auditProps);
     }
+    
+    public void assertAccountIdFromPathMatches(
+            String ncaId,  // Value of the path variable in super admin endpoints
+            Authentication authentication) {
+        // ApiKey
+        if (authentication.getPrincipal() instanceof OAuth2AuthenticatedPrincipal principal
+                && principal.getAttributes() != null
+                && principal.getAttributes().get(ApiKeyValidationResult.POLICY_RESULT_ATTRIBUTE)
+                instanceof ApiKeyValidationResult policyResult) {
+            // Check if the nca_id in the ApiKey matches the value from the path variable.
+            if (!policyResult.getNcaId().equals(ncaId)) {
+                var mesg = MESG_ACCOUNT_ID_MISMATCH.formatted(policyResult.getNcaId(), ncaId);
+                log.error(mesg);
+                throw new ForbiddenException(mesg);
+            }
+            return;
+        }
 
+        // JWT: No-op
+        if (authentication instanceof JwtAuthenticationToken) {
+            // No need to further check for any match for JWTs for super admin endpoints.
+            return;
+        }
+
+        throw new UnprocessableEntityException(MESG_UNSUPPORTED_AUTH_OR_BAD_API_KEY_POLICY
+                                                       .formatted(authentication.getClass()));
+    }
 }

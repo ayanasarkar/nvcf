@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2009 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
@@ -181,7 +178,7 @@ func (e Equalities) deepValueEqual(v1, v2 reflect.Value, visited map[visit]bool,
 			}
 
 			// Two lists that are both empty and both non nil are equal
-			if v1.Len() == 0 || v2.Len() == 0 {
+			if v1.Len() == 0 && v2.Len() == 0 {
 				return true
 			}
 		}
@@ -232,7 +229,7 @@ func (e Equalities) deepValueEqual(v1, v2 reflect.Value, visited map[visit]bool,
 			}
 
 			// Two maps that are both empty and both non nil are equal
-			if v1.Len() == 0 || v2.Len() == 0 {
+			if v1.Len() == 0 && v2.Len() == 0 {
 				return true
 			}
 		}

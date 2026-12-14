@@ -235,7 +235,7 @@ int main(int argc, char **argv)
     if (!init) { puts(dlerror()); return 3; }
     init();
     int o, m;
-    int scanned = rdma_files(&o, &m, 1) == 0;
+    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
     printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
     char rep[GPUSHARE_REPLY_MAX];
     do_quiesce(rep, sizeof(rep));

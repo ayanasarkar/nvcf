@@ -135,7 +135,7 @@ function FunctionDetail() {
 			/>
 
 			<div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-x-8">
-				<Panel elevation="high" slotHeading="Basic Details">
+				<Panel slotHeading="Basic Details">
 					<DetailList
 						items={[
 							{ label: "Status", value: <StatusBadge status={fn.status} /> },
@@ -176,7 +176,7 @@ function FunctionDetail() {
 					/>
 				</Panel>
 
-				<Panel elevation="high" slotHeading="Invocation">
+				<Panel slotHeading="Invocation">
 					<CodeSnippet
 						language="shell"
 						slotActions={
@@ -192,7 +192,7 @@ function FunctionDetail() {
 
 				<div className="flex flex-col gap-6">
 					{fn.helmChart ? (
-						<Panel elevation="high" slotHeading="Helm Chart Details">
+						<Panel slotHeading="Helm Chart Details">
 							<DetailList
 								items={[
 									{ label: "Helm Chart", value: fn.helmChart },
@@ -218,14 +218,17 @@ function FunctionDetail() {
 									{
 										label: "Helm Chart Overrides",
 										value: fn.containerArgs ? (
-											<CodeSnippet value={fn.containerArgs} />
+											<CodeSnippet
+												copyButton="inline"
+												value={fn.containerArgs}
+											/>
 										) : undefined,
 									},
 								]}
 							/>
 						</Panel>
 					) : (
-						<Panel elevation="high" slotHeading="Container Details">
+						<Panel slotHeading="Container Details">
 							<DetailList
 								items={[
 									{ label: "Container Image", value: fn.containerImage },
@@ -251,13 +254,16 @@ function FunctionDetail() {
 									{
 										label: "Environment",
 										value: envContent ? (
-											<CodeSnippet value={envContent} />
+											<CodeSnippet copyButton="inline" value={envContent} />
 										) : undefined,
 									},
 									{
 										label: "Container Args",
 										value: fn.containerArgs ? (
-											<CodeSnippet value={fn.containerArgs} />
+											<CodeSnippet
+												copyButton="inline"
+												value={fn.containerArgs}
+											/>
 										) : undefined,
 									},
 								]}
@@ -265,7 +271,7 @@ function FunctionDetail() {
 						</Panel>
 					)}
 
-					<Panel elevation="high" slotHeading="Endpoint and Health">
+					<Panel slotHeading="Endpoint and Health">
 						<DetailList
 							items={[
 								{
@@ -290,7 +296,7 @@ function FunctionDetail() {
 							versionId={versionId}
 						/>
 					) : (
-						<Panel elevation="high" slotHeading="Instance Types">
+						<Panel slotHeading="Instance Types">
 							<StatusMessage
 								slotHeading="No Instance Type Yet"
 								slotMedia={<Lightbulb size={32} />}
@@ -299,7 +305,7 @@ function FunctionDetail() {
 						</Panel>
 					)}
 
-					<Panel elevation="high" slotHeading="Rate Limit">
+					<Panel slotHeading="Rate Limit">
 						<DetailList
 							items={[
 								{ label: "Global Rate Limits", value: globalRateLimits },

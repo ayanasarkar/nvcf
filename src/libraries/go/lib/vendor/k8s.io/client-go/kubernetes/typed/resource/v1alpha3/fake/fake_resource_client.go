@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -33,6 +30,10 @@ type FakeResourceV1alpha3 struct {
 
 func (c *FakeResourceV1alpha3) DeviceTaintRules() v1alpha3.DeviceTaintRuleInterface {
 	return newFakeDeviceTaintRules(c)
+}
+
+func (c *FakeResourceV1alpha3) ResourcePoolStatusRequests() v1alpha3.ResourcePoolStatusRequestInterface {
+	return newFakeResourcePoolStatusRequests(c)
 }
 
 // RESTClient returns a RESTClient that is used to communicate

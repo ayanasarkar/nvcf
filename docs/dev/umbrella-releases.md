@@ -150,20 +150,34 @@ deletions while permitting creation by the release workflow. Keep component tag
 rules intact. The umbrella tag namespace intentionally does not match component
 release triggers. Record the effective rules in the release review.
 
+Also before the first release, set the `NGC_EXTERNAL_API_KEY` repository
+Actions secret to an NGC API key of an account outside the `nvidia/nvcf` org
+with pull access only. An org member can pull artifacts that customers
+cannot. The publish workflow passes the key only to its availability step.
+Without the secret, every mode fails.
+
 Run `Publish Umbrella Release` from `main` with `version=X.Y.Z` and
 `target=FULL_REVIEWED_PRODUCT_COMMIT`. Use `mode=validate`, then `draft`.
 Keep that full target SHA for retries and promotion, even if `main` advances.
 The target must already belong to `main` and contain the final manifest and notes.
-The workflow validates source identities and assets; it does not execute QA
-or independently enforce a release-owner hold on external catalog publication.
+The workflow validates source identities and assets; it does not execute QA.
+In every mode it also checks that customers can pull each NVCF image and chart
+of the three selected inventories and that each stack deployment bundle has
+finished uploading, and writes the result to the job summary. `validate` and
+`draft` only report missing artifacts, because the draft is created before
+customer catalog publication. Use that report to finish catalog publication
+before promoting.
 The publisher uploads missing assets, verifies existing bytes, and leaves an
 interrupted upload as a draft. Retry identical inputs. A checksum conflict
 requires investigation; do not replace a published asset.
 
 After the draft's complete asset readback and reviewed qualification, use
-`mode=promote`. Verify anonymous downloads of every asset and record the
-`nvcf/X.Y.Z` tag commit and manifest digest. Product publication does not change
-the docs default or publish the site.
+`mode=promote`. Promotion fails before any release write when a required
+artifact or bundle is missing or could not be checked, and the job summary
+names it. A missing optional artifact is reported without failing. Verify
+anonymous downloads of every asset and record the `nvcf/X.Y.Z` tag commit and
+manifest digest. Product publication does not change the docs default or
+publish the site.
 
 ## Prepare and activate maintained docs
 

@@ -515,6 +515,9 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	tail.releaseMarker = clearMarker
 	err = tail.run()
 	markerKept = tail.markerKept
+	if markerKept {
+		a.markDisposal(placeholderInfo.Labels["io.kubernetes.pod.uid"])
+	}
 	if err != nil {
 		return nil, err
 	}

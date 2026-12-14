@@ -154,6 +154,94 @@ imagePullSecrets:
 {{- end }}
 {{- end }}
 
+{{- /* nvsnap node data paths. Every directory nvsnap writes bulk data to
+       on a node derives from agent.dataRoot. It has no default: the
+       operator sets it after checking the node's disks
+       (docs/operate/INSTALL.md, "Node data paths"), so that an upgrade never
+       moves a cluster's bulk data by itself (containerd's root is often the
+       large local NVMe and /var/lib/kubelet a small boot disk). It must
+       never be the container runtime's image filesystem
+       (/var/lib/containerd, /var/lib/containers): image pulls and these
+       writes then share one disk, and filling it puts the node in
+       DiskPressure, which evicts the agent (restore copies of a large
+       model are hundreds of GB each). A per-path key, when set, still
+       wins and needs no dataRoot, but gets the same check: a key under
+       /var/lib/containerd, /var/lib/containers or the configured runtime
+       storage fails the render. So does `helm upgrade --reuse-values` from
+       the previous chart, whose defaults were such paths: the upgrade stops
+       and names the key, instead of moving the data or leaving it there.
+       The agent checks the filesystems on the node as well
+       (internal/agent/data_fs_guard.go). agent.allowDataOnImageFs lets
+       both through, for dev setups. scripts/test-helm-chart.sh, check 8, holds
+       the chart to this. */ -}}
+{{- define "nvsnap.agent.dataRoot" -}}
+{{- $root := required "agent.dataRoot is required: the node directory all nvsnap data derives from. Check the nodes' disks first (docs/operate/INSTALL.md, Node data paths); /var/lib/kubelet/nvsnap keeps it on the kubelet volume" .Values.agent.dataRoot | trimSuffix "/" -}}
+{{- include "nvsnap.agent.validateDataPath" (dict "key" "agent.dataRoot" "path" $root "Values" .Values) -}}
+{{- $root -}}
+{{- end }}
+
+{{- /* Refuses a data path (agent.dataRoot, or a per-path key) that is
+       relative, or on the container runtime's image storage: under
+       /var/lib/containerd, /var/lib/containers or
+       agent.hostPaths.containerdStorage, after cleaning (// and /./),
+       unless agent.allowDataOnImageFs. */ -}}
+{{- define "nvsnap.agent.validateDataPath" -}}
+{{- $key := .key -}}
+{{- $given := .path -}}
+{{- if not (hasPrefix "/" $given) -}}
+{{- fail (printf "%s must be an absolute path, got %q" $key $given) -}}
+{{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9/._-]+$" $given) -}}
+{{- fail (printf "%s %q: use only letters, digits, /, ., _ and - (the path is written unquoted into agent flags and mounts)" $key $given) -}}
+{{- end -}}
+{{- $p := clean $given -}}
+{{- if not .Values.agent.allowDataOnImageFs -}}
+{{- $storage := .Values.agent.hostPaths.containerdStorage | default "" -}}
+{{- if $storage }}{{ $storage = clean $storage }}{{ end -}}
+{{- range $img := list "/var/lib/containerd" "/var/lib/containers" $storage -}}
+{{- if and $img (or (eq $p $img) (hasPrefix (printf "%s/" $img) $p)) -}}
+{{- fail (printf "%s %q is on the container runtime's image storage (%s); keep nvsnap data off it: set agent.dataRoot (e.g. /var/lib/kubelet/nvsnap, or a dedicated local disk) and drop the per-path keys (helm upgrade --reset-then-reuse-values), or set agent.allowDataOnImageFs=true for a dev setup. See docs/operate/INSTALL.md, Node data paths" $key $given $img) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{- /* A per-path key (checked as above), else <dataRoot>/<sub>. if/else,
+       not `default`: default evaluates its fallback, which requires
+       dataRoot. */ -}}
+{{- define "nvsnap.agent.dataPath" -}}
+{{- if .path -}}
+{{- include "nvsnap.agent.validateDataPath" (dict "key" .key "path" .path "Values" .ctx.Values) -}}
+{{- .path -}}
+{{- else -}}
+{{- printf "%s/%s" (include "nvsnap.agent.dataRoot" .ctx) .sub -}}
+{{- end -}}
+{{- end }}
+
+{{- define "nvsnap.agent.checkpointsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.checkpoints "sub" "checkpoints" "key" "agent.hostPaths.checkpoints" "ctx" .) -}}
+{{- end }}
+
+{{- define "nvsnap.agent.cachePath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapCache "sub" "cache" "key" "agent.hostPaths.nvsnapCache" "ctx" .) -}}
+{{- end }}
+
+{{- define "nvsnap.agent.stagingPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapStaging "sub" "staging" "key" "agent.hostPaths.nvsnapStaging" "ctx" .) -}}
+{{- end }}
+
+{{- define "nvsnap.agent.overlaysPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapOverlays "sub" "overlays" "key" "agent.hostPaths.nvsnapOverlays" "ctx" .) -}}
+{{- end }}
+
+{{- define "nvsnap.agent.modelsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
+{{- end }}
+
+{{- define "nvsnap.agent.modelCachePath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" (.Values.agent.nodeModelCache | default dict).root "sub" "model-cache" "key" "agent.nodeModelCache.root" "ctx" .) -}}
+{{- end }}
+
 {{/*
 "true" when rails copies run over the NICs pods already hold
 (internal/agent/rails_netns.go): always, wherever they can, that is rails
@@ -165,3 +253,21 @@ Otherwise empty, and copies use the rails pods. There is no switch.
 {{- $r := .Values.agent.rails -}}
 {{- if and $r.enabled (eq ($r.nicMode | default "claim") "resource") .Values.agent.hostPID -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+Earlier checkpoint directories, comma-separated: the previous chart default
+plus agent.previousCheckpointDirs, never the current one. Each one is
+mounted read-write into the agent, which writes every record startup
+recovery reads there too: an agent rolled back to that directory finds it.
+*/}}
+{{- define "nvsnap.agent.previousCheckpointDirs" -}}
+{{- $cur := include "nvsnap.agent.checkpointsPath" . | clean }}
+{{- $prev := list }}
+{{- range concat (list "/var/lib/containerd/nvsnap-checkpoints") (.Values.agent.previousCheckpointDirs | default list) }}
+{{- if or (not (isAbs .)) (not (regexMatch "^[A-Za-z0-9/._-]+$" .)) }}
+{{- fail (printf "agent.previousCheckpointDirs: %q must be an absolute path of letters, digits and / . _ -" .) }}
+{{- end }}
+{{- if ne (clean .) $cur }}{{ $prev = append $prev (clean .) }}{{ end }}
+{{- end }}
+{{- $prev | uniq | join "," }}
+{{- end }}

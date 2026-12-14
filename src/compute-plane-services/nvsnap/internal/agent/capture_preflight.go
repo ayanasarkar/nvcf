@@ -96,6 +96,11 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 	return out
 }
 
+// preflightRefusalPrefix starts the reason of every refusal
+// configurationRefusal makes: how a record tells a refusal (nothing was
+// frozen) from a capture that failed (isRefusal).
+const preflightRefusalPrefix = "preflight: "
+
 // configurationRefusal is why the blocking findings fs refuse every
 // capture of the configuration, not only of this instance; "" when they
 // may not. A socket a checkpoint cannot save (MPTCP) is opened by the
@@ -113,7 +118,7 @@ func configurationRefusal(fs []PreflightFinding) string {
 	if len(why) == 0 {
 		return ""
 	}
-	return "preflight: " + strings.Join(why, "; ")
+	return preflightRefusalPrefix + strings.Join(why, "; ")
 }
 
 // podPreflight is the spec checks of member pod, whose container is
@@ -134,6 +139,11 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	}
 	if rank && !a.gpushareEnabledFor(pod) {
 		add(container, preflightBlock, "gpushare", "a GPU rank without the gpushare library: its GPU memory cannot be saved")
+	}
+	if store := gpushareStoreOutside(pod, a.checkpointHostRoot()); store != "" {
+		add(container, preflightBlock, "gpushare-store", "the pod's gpushare store is at "+store+", outside the agent's checkpoint directory "+
+			a.checkpointHostRoot()+": the pod was admitted before nvsnap's data moved (agent.dataRoot), and the agent saves stores and "+
+			"opens fabric sessions where the pod does not see them; recreate the pod to capture it")
 	}
 	// An opted-in engine (nixlOptIn) that spans nodes is refused
 	// nixl-pause by its spec too: its processes may not show it (a fabric
@@ -401,6 +411,21 @@ func mapsIBVLib(procBase string, pid int) bool {
 	return false
 }
 
+// netPlugin is the NCCL net plugin process pid has loaded (libnccl-net*.so,
+// the name NCCL looks for), by its file name, or "".
+func netPlugin(procBase string, pid int) string {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), "libnccl-net") {
+			return filepath.Base(f[5])
+		}
+	}
+	return ""
+}
+
 // rdmaFindings blocks the capture of a container whose processes hold
 // RDMA devices, one finding per process, naming it and its devices. A
 // process whose NCCL takes its verbs from libnvsnap_ibv.so only warns:
@@ -408,7 +433,11 @@ func mapsIBVLib(procBase string, pid int) bool {
 // again. Which of its device files are NCCL's cannot be told from here;
 // the process itself tells them apart (nvsnap_ibv_fds), and its "quiesce"
 // refuses RDMA left outside NCCL's (UCX, NIXL), before anything stops, so
-// the workload runs on (gpushare.c do_quiesce).
+// the workload runs on (gpushare.c do_quiesce). The warning names the NCCL
+// net plugin the process has loaded: if the plugin links libibverbs
+// (DT_NEEDED) and holds the devices (or NCCL GIN is in use, which is not
+// visible from here), "quiesce" refuses by name (nvsnap_rdma_users.c). DEVX channel files are not looked at:
+// UCX's IB transport (NIXL) keeps one, and the nixl pause handles it.
 func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []PreflightFinding {
 	pids := make([]int, 0, len(rdma))
 	for pid := range rdma {
@@ -419,9 +448,13 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 	for _, pid := range pids {
 		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
 		if mapsIBVLib(procBase, pid) {
+			plugin := ""
+			if p := netPlugin(procBase, pid); p != "" {
+				plugin = fmt.Sprintf("; NCCL net plugin %s is loaded: if it links libibverbs and holds them, or NCCL GIN is in use, the quiesce refuses by name", p)
+			}
 			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "rdma", PID: pid,
-				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured",
-					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName)})
+				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured%s",
+					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName, plugin)})
 			continue
 		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
@@ -768,4 +801,20 @@ func mountReadOnly(mounts []mountEntry, path string) bool {
 		}
 	}
 	return ro
+}
+
+// gpushareStoreOutside is the host path of pod's gpushare store volume
+// when it lies outside the checkpoint host root, "" otherwise (or without
+// the volume).
+func gpushareStoreOutside(pod *corev1.Pod, root string) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name != webhook.GPUShareStoreVolume || v.HostPath == nil {
+			continue
+		}
+		p, r := filepath.Clean(v.HostPath.Path), filepath.Clean(root)
+		if p != r && !strings.HasPrefix(p, r+"/") {
+			return v.HostPath.Path
+		}
+	}
+	return ""
 }

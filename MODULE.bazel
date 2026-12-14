@@ -536,8 +536,9 @@ oci.pull(
     ],
 )
 
-# NVIDIA distroless static: the base for the BYOO collector images. Both
-# collector binaries are pure Go built with CGO disabled, so they need no libc.
+# NVIDIA distroless static: the base for the BYOO collector images and the
+# request-trace-uploader image. Their binaries are pure Go built with CGO
+# disabled, so they need no libc.
 # Unlike distroless_go, this base ships no libc6 or zlib1g. It keeps the same
 # nvs user (1000:1000), CA certificates, and tzdata. v4.1.5.
 oci.pull(

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -27,7 +24,10 @@ import (
 
 // OverheadApplyConfiguration represents a declarative configuration of the Overhead type for use
 // with apply.
+//
+// Overhead structure represents the resource overhead associated with running a pod.
 type OverheadApplyConfiguration struct {
+	// podFixed represents the fixed resource overhead associated with running a pod.
 	PodFixed *corev1.ResourceList `json:"podFixed,omitempty"`
 }
 

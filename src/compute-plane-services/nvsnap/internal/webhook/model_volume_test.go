@@ -1272,8 +1272,8 @@ func TestModelVolume_DefaultHFCache_PinsHFHomeToLanding(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := viewMV(pod, patches)
-	if v.env["HOME"] != "/opt/nvsnap/cache" {
-		t.Fatalf("precondition: HOME is moved to the cachedir, got %q (env %v)", v.env["HOME"], v.env)
+	if v.env["HOME"] != "" {
+		t.Fatalf("HOME must not be moved to the cachedir, got %q (env %v)", v.env["HOME"], v.env)
 	}
 	if v.env["HF_HOME"] != modelid.NVSnapHFHome {
 		t.Errorf("HF_HOME must pin the cache to the mounted model, got %q (env %v)", v.env["HF_HOME"], v.env)

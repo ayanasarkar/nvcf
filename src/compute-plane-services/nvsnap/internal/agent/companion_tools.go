@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -361,7 +362,9 @@ func agentTolerates(tolerations []corev1.Toleration, node *corev1.Node) bool {
 		}
 		tolerated := false
 		for j := range all {
-			if all[j].ToleratesTaint(taint) {
+			// Lt and Gt operators stay unmatched, as they were before
+			// ToleratesTaint gained the comparison-operator switch.
+			if all[j].ToleratesTaint(logr.Discard(), taint, false) {
 				tolerated = true
 				break
 			}

@@ -58,7 +58,23 @@ enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2 };  /* CUprocessState */
 static int state = RUNNING;
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
-CUresult cuCheckpointProcessLock(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return 0; }
+char *getenv(const char *);
+typedef struct FILE FILE;
+FILE *fopen(const char *, const char *);
+int fprintf(FILE *, const char *, ...);
+int fclose(FILE *);
+/* STUB_GROW_AT_LOCK=MIB: an allocation the process made through a path the
+ * shim does not hold (cuMemAllocPitch, say) completes just before the lock
+ * takes effect: NVML's figure grows by MIB (written to NVML_STUB_GROWN). */
+CUresult cuCheckpointProcessLock(int pid, void *a)
+{
+    (void)pid; (void)a;
+    const char *mib = getenv("STUB_GROW_AT_LOCK"), *to = getenv("NVML_STUB_GROWN");
+    FILE *f = mib && to ? fopen(to, "w") : 0;
+    if (f) fprintf(f, "%s\n", mib), fclose(f);
+    state = LOCKED;
+    return 0;
+}
 CUresult cuCheckpointProcessCheckpoint(int pid, void *a) { (void)pid; (void)a; state = CHECKPOINTED; return 0; }
 CUresult cuCheckpointProcessRestore(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return 0; }
 CUresult cuCheckpointProcessUnlock(int pid, void *a) { (void)pid; (void)a; state = RUNNING; return 0; }
@@ -79,13 +95,23 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 # A library whose NCCL release refused after the fence: it answers every
 # command that would let it run again with an error (gpushare.c, DOOMED_REPLY).
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
+# A library whose "release" fails before the fence: it runs on as before.
+release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
+# A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
+# plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
+# one from then on), as a process that allocates between attempts; "busy"
+# answers "err busy (state lock)". N:H: also H MiB of host allocations
+# release saves (plan's second number).
+plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.bind("\0nvsnap-gpushare.%d" % os.getpid())
 s.listen(16)
 def serve():
+    global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
     held = refused = False
     while True:
@@ -96,10 +122,17 @@ def serve():
         if doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
+        elif release_fails and verb == "release":
+            rep = "err cannot save GPU memory (stub)"
         elif refused and verb in ("resume", "open", "hold", "quiesce"):
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif cmd == "plan" and plan is not None:
+            plan = plans.pop(0) if len(plans) > 1 else plans[0]
+            dev, _, hst = plan.partition(":")
+            rep = "err busy (state lock)" if plan == "busy" else "ok plan %d" % (int(dev) << 20) + \
+                (" %d" % (int(hst) << 20) if hst else "")
         elif cmd == "poll":
             rep = "ok idle 0"
         elif cmd == "quiesce":
@@ -121,6 +154,9 @@ def serve():
             rep = "ok opened" if held else "ok not held"
             held = False
         elif verb in ("release", "load", "fabmap", "remap"):
+            if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
+                with open(sys.argv[1] + ".freed", "w") as f:
+                    f.write(plan if verb == "release" else "0")
             rep = "ok"
         else:
             rep = "err unknown command"

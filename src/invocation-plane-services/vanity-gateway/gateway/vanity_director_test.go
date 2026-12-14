@@ -193,6 +193,62 @@ func TestDeprecationHeaderWithPathOverride(t *testing.T) {
 	assert.Equal(t, eolDate.Format(time.RFC3339), deprecationHeader, "Deprecation header value should match")
 }
 
+func TestProxyStripsClientForwardedHostHeaders(t *testing.T) {
+	received := make(chan http.Header, 1)
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamServer.Close()
+
+	director, err := NewVanityDirector(upstreamServer.URL, http.DefaultTransport)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		serve func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name: "exec",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				director.ServeExec(newVanityExecRequest("func-123", "version-456", nil, false, time.Time{}, ""), w, r)
+			},
+		},
+		{
+			name: "pexec",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				director.ServeExec(newVanityExecRequest("func-123", "version-456", nil, true, time.Time{}, ""), w, r)
+			},
+		},
+		{
+			name:  "polling",
+			serve: director.ServePolling,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/test", nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			req.Header.Set("X-Forwarded-Host", "11111111-1111-1111-1111-111111111111.invocation.example.com")
+			req.Header.Set("Forwarded", "host=11111111-1111-1111-1111-111111111111.invocation.example.com")
+			req.Header.Set("X-Forwarded-For", "203.0.113.7")
+			recorder := httptest.NewRecorder()
+
+			tc.serve(recorder, req)
+
+			result := recorder.Result()
+			defer result.Body.Close()
+			require.Equal(t, http.StatusOK, result.StatusCode)
+
+			headers := <-received
+			assert.Empty(t, headers.Values("X-Forwarded-Host"))
+			assert.Empty(t, headers.Values("Forwarded"))
+			assert.Equal(t, "203.0.113.7, 192.0.2.1", headers.Get("X-Forwarded-For"))
+		})
+	}
+}
+
 func TestModifyTooManyRequestsResponse(t *testing.T) {
 	tests := []struct {
 		name            string

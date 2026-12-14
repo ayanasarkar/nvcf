@@ -18,38 +18,63 @@ package com.nvidia.nvcf.rest.function.invocation;
 
 import static com.nvidia.nvcf.IntegrationTestConfiguration.MOCK_OAUTH2_TOKEN_SERVER;
 import static com.nvidia.nvcf.configuration.notary.NotaryAuthManagerConfiguration.VALIDITY;
+import static com.nvidia.nvcf.service.azp.AuthorizedPartiesService.AUTHORIZED_WILDCARD_ACCOUNT;
 import static com.nvidia.nvcf.util.TestConstants.SCOPE_INVOKE_FUNCTION;
+import static com.nvidia.nvcf.util.TestConstants.TEST_AUTHORIZED_NCA_ID_1;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_NCA_ID;
+import static com.nvidia.nvcf.util.TestConstants.TEST_OWNER_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_1;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_3;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_4;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.nimbusds.jwt.JWTParser;
+import com.nvidia.nvcf.proto.ClientInvokeResponse;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenResponse;
 import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
+import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.Resource;
+import com.nvidia.nvcf.service.azp.AuthorizedPartiesService;
 import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
+import com.nvidia.nvcf.util.MockApiKeysServer;
 import com.nvidia.nvcf.util.MockNotaryServer;
+import com.nvidia.nvcf.util.NotaryTokenUtils;
+import io.grpc.Status.Code;
+import io.grpc.StatusRuntimeException;
+import java.net.URI;
+import java.util.Date;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.RequestEntity;
+import org.springframework.http.ResponseEntity;
 
 class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest {
+
+    private static final String API_KEY = "nvapi-stg-some-key";
+    private static final UUID OTHER_FUNCTION_ID = UUID.randomUUID();
+    private static final UUID OTHER_VERSION_ID = UUID.randomUUID();
+    private static final UUID PUBLIC_VERSION_ID = UUID.randomUUID();
+
+    @Autowired
+    private AuthorizedPartiesService authPartiesService;
 
     @Value("${nvcf.notary.base-url}")
     private String notaryBaseUrl;
@@ -364,5 +389,255 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         assertThat(assertions.clientId()).isEqualTo("test_client_id");
     }
 
-}
+    @Test
+    void apiKeyCannotIssueBulkTokenForFunctionOutsideItsResources() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
 
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(OTHER_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void apiKeyIssuesBulkTokenForFunctionInItsResources() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+    }
+
+    @Test
+    void versionScopedApiKeyBulkTokenIsPinnedToAllowedVersions() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    @Test
+    void versionScopedApiKeyKeepsPrivateVersionWhenAnotherVersionIsPublic() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response)).contains(
+                new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    @Test
+    void versionScopedApiKeyGetsBulkTokenWhenPublicVersionIsNotActive() {
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response)).containsExactlyInAnyOrder(
+                new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1),
+                new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+    }
+
+    @Test
+    void authorizedFunctionsKeyKeepsSharedFunctionVersionless() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        MockApiKeysServer.setResponse(TEST_AUTHORIZED_NCA_ID_1, TEST_OWNER_ID,
+                                      List.of(new Resource("authorized-functions", "*")),
+                                      List.of(SCOPE_INVOKE_FUNCTION));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+    }
+
+    @Test
+    void versionlessTokenOutsideKeyCannotInvokePrivateVersion() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", OTHER_FUNCTION_ID + "/*"));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+        assertInvocationDenied(API_KEY, TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        assertInvocationDenied(response.getBody().accessToken(), TEST_FUNCTION_ID,
+                               TEST_VERSION_ID_1);
+    }
+
+    @Test
+    void pinnedTokenInvokesPublicVersionCreatedAfterIssue() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", OTHER_FUNCTION_ID + "/*"));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+        var laterVersion = UUID.randomUUID();
+        createFunctionVersion(TEST_FUNCTION_ID, laterVersion);
+        setFunctionActive(TEST_FUNCTION_ID, laterVersion);
+        shareFunctionVersion(TEST_FUNCTION_ID, laterVersion, AUTHORIZED_WILDCARD_ACCOUNT);
+        authPartiesService.clearPublicFunctionCache();
+
+        var invoked = functionAuth(response.getBody().accessToken(), TEST_FUNCTION_ID.toString(),
+                                   laterVersion.toString());
+
+        assertThat(invoked.getFunctionVersionsList())
+                .extracting(ClientInvokeResponse.FunctionVersion::getFunctionVersionId)
+                .containsExactly(laterVersion.toString());
+    }
+
+    @Test
+    void assertionTokenCannotIssueTokenForAnotherFunction() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        var response = issueBulkToken(token, new BasicFunctionDto(OTHER_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void assertionTokenCannotIssueSingleFunctionTokenForAnotherFunction() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        var response = issueSingleFunctionToken(token, OTHER_FUNCTION_ID);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void assertionTokenCannotWidenVersionsOnSingleFunctionEndpoint() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+
+        var response = issueSingleFunctionToken(token, TEST_FUNCTION_ID);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void assertionTokenCanIssueTokenWithinItsFunctions() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        var token = assertionToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        var response = issueBulkToken(token,
+                                      new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    @Test
+    void tokenIssuedToScopedApiKeyInvokesOnlyItsFunctions() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var token = response.getBody().accessToken();
+
+        var allowed = functionAuth(token, TEST_FUNCTION_ID.toString(),
+                                   TEST_VERSION_ID_1.toString());
+
+        assertThat(allowed.getFunctionId()).isEqualTo(TEST_FUNCTION_ID.toString());
+        assertInvocationDenied(token, OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+    }
+
+    @Test
+    void versionScopedApiKeySingleFunctionTokenIsPinnedToAllowedVersions() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueSingleFunctionToken(API_KEY, TEST_FUNCTION_ID);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    private void assertInvocationDenied(String bearer, UUID functionId, UUID versionId) {
+        assertThatThrownBy(() -> functionAuth(bearer, functionId.toString(), versionId.toString()))
+                .isInstanceOfSatisfying(StatusRuntimeException.class, e ->
+                        assertThat(e.getStatus().getCode()).isEqualTo(Code.PERMISSION_DENIED));
+    }
+
+    private static void setApiKeyResources(Resource... resources) {
+        MockApiKeysServer.setResponse(TEST_NCA_ID, TEST_OWNER_ID, List.of(resources),
+                                      List.of(SCOPE_INVOKE_FUNCTION));
+    }
+
+    @SneakyThrows
+    private String assertionToken(BasicFunctionDto... functions) {
+        var assertion = new InvocationAssertion(TEST_NCA_ID, null, null, List.of(functions),
+                                                "test_client_id");
+        return NotaryTokenUtils.getJwt(TEST_CLIENT_SUBJECT,
+                                       jsonMapper.writeValueAsString(assertion),
+                                       URI.create(notaryBaseUrl).toURL(),
+                                       nvcfAudience,
+                                       new Date());
+    }
+
+    private ResponseEntity<InvocationTokenResponse> issueSingleFunctionToken(String bearer,
+                                                                             UUID functionId) {
+        var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions/" + functionId)
+                .header("Authorization", "Bearer " + bearer)
+                .body(new InvocationTokenRequest("test_client_id"));
+        return testRestTemplate.exchange(requestEntity, InvocationTokenResponse.class);
+    }
+
+    private ResponseEntity<InvocationTokenResponse> issueBulkToken(String bearer,
+                                                                   BasicFunctionDto... functions) {
+        var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions")
+                .header("Authorization", "Bearer " + bearer)
+                .body(MultiFunctionsInvocationTokenRequest.builder()
+                              .functions(List.of(functions))
+                              .clientId("test_client_id")
+                              .build());
+        return testRestTemplate.exchange(requestEntity, InvocationTokenResponse.class);
+    }
+
+    @SneakyThrows
+    private List<BasicFunctionDto> intendedFunctions(
+            ResponseEntity<InvocationTokenResponse> response) {
+        assertThat(response.getBody()).isNotNull();
+        var claims = JWTParser.parse(response.getBody().accessToken()).getJWTClaimsSet();
+        return jsonMapper.convertValue(claims.getClaim("assertion"), InvocationAssertion.class)
+                .intendedFunctions();
+    }
+
+}

@@ -84,6 +84,7 @@ test_controller_deployment() {
         --set controller.image.tag=dev \
         --set agent.image.tag=dev \
         --set api.image.tag=dev \
+        --set agent.dataRoot="${NVSNAP_DATA_ROOT:-/var/lib/kubelet/nvsnap}" \
         --wait \
         --timeout=300s 2>&1; then
         

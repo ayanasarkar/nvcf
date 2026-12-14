@@ -30,6 +30,7 @@ Run: python3 -I tests/gpushare/host/test_ibv.py
 CUDA_INC names the one with cuda.h; default /usr/local/cuda/include.)
 """
 
+import errno
 import os
 import re
 import selectors
@@ -121,15 +122,26 @@ int fake_gid_queries(void) { return gid_queries; }  /* GID table reads, either c
 void fake_move(void) { epoch++; counter[0] = 0; counter[1] = 50; }
 
 /* Knobs for the white-box cases (test_ibv.py PROBE). */
-static int port_block, port_in, fail_marker, fail_init, fail_destroy, err_opcode, async_calls, live_pds;
+static int modify_block, modify_in, gid_fail, port_block, port_in, fail_marker, fail_init, fail_destroy, fail_dereg, err_opcode, async_calls, live_pds;
 static uint32_t next_lkey;
 static struct fqp *event_qp;
 /* on: a port query stays in the provider until it is turned off. */
 void fake_port_block(int on) { __atomic_store_n(&port_block, on, __ATOMIC_SEQ_CST); }
 int fake_port_in(void) { return __atomic_load_n(&port_in, __ATOMIC_SEQ_CST); }  /* port queries in the provider */
+/* The next receive post stays in the provider, before it looks at its
+ * requests, until fake_recv_go (or 5 s). */
+static int recv_hold, recv_in, recv_go;
+void fake_recv_hold(void) { __atomic_store_n(&recv_go, 0, __ATOMIC_SEQ_CST); __atomic_store_n(&recv_hold, 1, __ATOMIC_SEQ_CST); }
+int fake_recv_in(void) { return __atomic_load_n(&recv_in, __ATOMIC_SEQ_CST); }
+void fake_recv_go(void) { __atomic_store_n(&recv_go, 1, __ATOMIC_SEQ_CST); }
 void fake_fail_marker(int nth) { fail_marker = nth; }   /* the nth fence write's post fails */
+/* on: a move to RTR stays in the provider until it is turned off. */
+void fake_modify_block(int on) { __atomic_store_n(&modify_block, on, __ATOMIC_SEQ_CST); }
+int fake_modify_in(void) { return __atomic_load_n(&modify_in, __ATOMIC_SEQ_CST); }
+void fake_gid_fail(int n) { gid_fail = n; }             /* the next n ibv_query_gid calls fail */
 void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to INIT fail */
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
+void fake_fail_dereg(int n) { fail_dereg = n; }         /* the next n deregistrations fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
 void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
@@ -160,12 +172,15 @@ static struct fmr *mr_by(uint32_t key, int remote, struct ibv_context *c)
     return NULL;
 }
 
+static int sends_seen;  /* send requests the provider took in, any outcome */
+int fake_sends(void) { return __atomic_load_n(&sends_seen, __ATOMIC_SEQ_CST); }
 static int post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
     struct fqp *s = (struct fqp *)qp;
     union ibv_gid me;
     gid_of(epoch, di(qp->context), &me);
     for (; wr; wr = wr->next) {
+        __atomic_add_fetch(&sends_seen, 1, __ATOMIC_SEQ_CST);
         if (wr->wr_id == 0x6e76736e61706962ULL && fail_marker && !--fail_marker) { *bad = wr; return ENOMEM; }
         int status = IBV_WC_SUCCESS;
         struct fqp *d = NULL;
@@ -210,6 +225,11 @@ static int post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_
 static int post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad)
 {
     struct fqp *q = (struct fqp *)qp;
+    if (__atomic_exchange_n(&recv_hold, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&recv_in, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&recv_go, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        __atomic_store_n(&recv_in, 0, __ATOMIC_SEQ_CST);
+    }
     for (; wr; wr = wr->next) {
         if (q->nr == 64 || (wr->num_sge && !mr_by(wr->sg_list[0].lkey, 0, qp->context))) { *bad = wr; return EINVAL; }
         q->r[q->nr].wr_id = wr->wr_id;
@@ -276,7 +296,7 @@ static void gid_at(struct ibv_context *c, int i, union ibv_gid *g)
     if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[14] = di(c); g->raw[15] = i; return; }
     gid_of(epoch, di(c), g);
 }
-int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g) { (void)p; gid_queries++; gid_at(c, i, g); return 0; }
+int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g) { (void)p; gid_queries++; if (gid_fail && gid_fail--) return EIO; gid_at(c, i, g); return 0; }
 /* ibv_query_gid_ex (rdma-core's inline calls this): the entry and its type.
  * Built with NO_GID_EX: a libibverbs older than rdma-core 32, without it. */
 #ifndef NO_GID_EX
@@ -297,7 +317,14 @@ int ibv_query_pkey(struct ibv_context *c, uint8_t p, int i, __be16 *k) { (void)c
 int ibv_query_qp(struct ibv_qp *q, struct ibv_qp_attr *a, int m, struct ibv_qp_init_attr *ia)
 { (void)q; (void)a; (void)m; (void)ia; return 0; }
 struct ibv_pd *ibv_alloc_pd(struct ibv_context *c) { struct ibv_pd *p = calloc(1, sizeof(*p)); p->context = c; live_pds++; return p; }
-int ibv_dealloc_pd(struct ibv_pd *p) { free(p); live_pds--; return 0; }
+/* As the kernel: a protection domain, or a completion queue, still in use by
+ * a live object is not destroyed (EBUSY). */
+int ibv_dealloc_pd(struct ibv_pd *p)
+{
+    for (int i = 0; i < n_qps; i++) if (qps[i]->live && qps[i]->q.pd == p) return EBUSY;
+    for (int i = 0; i < n_mrs; i++) if (mrs[i]->live && mrs[i]->m.pd == p) return EBUSY;
+    free(p); live_pds--; return 0;
+}
 struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
     (void)access;
@@ -310,7 +337,7 @@ struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int acces
     mrs[n_mrs++] = m;
     return &m->m;
 }
-int ibv_dereg_mr(struct ibv_mr *m) { ((struct fmr *)m)->live = 0; return 0; }
+int ibv_dereg_mr(struct ibv_mr *m) { if (fail_dereg && fail_dereg--) return EBUSY; ((struct fmr *)m)->live = 0; return 0; }
 struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv_comp_channel *ch, int v)
 {
     (void)ch; (void)v;
@@ -318,7 +345,11 @@ struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv
     q->c.context = c; q->c.cqe = cqe; q->c.cq_context = x; q->live = 1;
     return &q->c;
 }
-int ibv_destroy_cq(struct ibv_cq *c) { ((struct fcq *)c)->live = 0; return 0; }
+int ibv_destroy_cq(struct ibv_cq *c)
+{
+    for (int i = 0; i < n_qps; i++) if (qps[i]->live && (qps[i]->q.send_cq == c || qps[i]->q.recv_cq == c)) return EBUSY;
+    ((struct fcq *)c)->live = 0; return 0;
+}
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 {
     struct fqp *q = calloc(1, sizeof(*q));
@@ -331,6 +362,11 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
     struct fqp *q = (struct fqp *)qp;
+    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RTR && __atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) usleep(1000);
+        __atomic_sub_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
+    }
     if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_INIT && fail_init) { fail_init--; return EINVAL; }
     /* The state machine's order: RTR only from INIT, RTS only from RTR. */
     if ((mask & IBV_QP_STATE) && ((a->qp_state == IBV_QPS_RTR && q->q.state != IBV_QPS_INIT) ||
@@ -535,9 +571,30 @@ static int in_drain_wait;
 /* Counts the broadcasts that let NCCL's held verbs calls go (reopen). */
 static int probe_broadcast(pthread_cond_t *c);
 #define pthread_cond_broadcast(c) probe_broadcast(c)
+/* dupwridrace: a lock of lock_watch that finds it held sets
+ * lock_contended (then waits for it as usual). */
+static pthread_mutex_t *lock_watch;
+static int lock_contended;
+static int probe_lock(pthread_mutex_t *m)
+{
+    if (m != __atomic_load_n(&lock_watch, __ATOMIC_SEQ_CST)) return pthread_mutex_lock(m);
+    if (!pthread_mutex_trylock(m)) return 0;
+    __atomic_store_n(&lock_contended, 1, __ATOMIC_SEQ_CST);
+    return pthread_mutex_lock(m);
+}
+#define pthread_mutex_lock(m) probe_lock(m)
+/* nomem: the library's malloc and realloc fail while fail_alloc is set. */
+static int fail_alloc;
+static void *probe_malloc(size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : malloc(n); }
+static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : realloc(p, n); }
+#define malloc(n) probe_malloc(n)
+#define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+#undef malloc
+#undef realloc
 #undef poll
 #undef pthread_cond_broadcast
+#undef pthread_mutex_lock
 static int gate_opens;
 static int probe_broadcast(pthread_cond_t *c)
 {
@@ -547,16 +604,20 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
-FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
+FK(void, fake_modify_block, int); FK(int, fake_modify_in, void); FK(void, fake_gid_fail, int);
+FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_fail_dereg, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
+FK(void, fake_recv_hold, void); FK(int, fake_recv_in, void); FK(void, fake_recv_go, void); FK(int, fake_sends, void);
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
-    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
+    G(fake_modify_block); G(fake_modify_in); G(fake_gid_fail);
+    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_fail_dereg); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
+    G(fake_recv_hold); G(fake_recv_in); G(fake_recv_go); G(fake_sends);
 #undef G
 }
 
@@ -747,6 +808,17 @@ static int sus_rc;
 static void *suspend_t(void *a) { (void)a; sus_rc = nvsnap_ibv_suspend(rep, sizeof(rep)); return NULL; }
 static void *open_t(void *a) { (void)a; nvsnap_ibv_open(); return NULL; }
 static int fence_rc;
+static struct ibv_qp *rtr_qp;
+static uint32_t rtr_dest;
+static int rtr_rc;
+static void *rtr_t(void *a)
+{
+    (void)a;
+    struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = rtr_dest,
+                             .ah_attr = { .is_global = 1, .dlid = 1, .port_num = 1, .grh = { .sgid_index = 4 } } };
+    rtr_rc = ibv_modify_qp(rtr_qp, &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+    return NULL;
+}
 static void *fence_t(void *a) { (void)a; __atomic_store_n(&fence_rc, nvsnap_ibv_fence(rep, sizeof(rep)), __ATOMIC_SEQ_CST); return NULL; }
 static struct ibv_async_event ev;
 static int got_event;
@@ -769,6 +841,53 @@ static void *send_t(void *a)
     qa->context->ops.post_send(qa, &w, &b);
     __atomic_store_n(&sent, 1, __ATOMIC_SEQ_CST);
     return NULL;
+}
+/* dupwridrace: two threads post a receive with the same wr_id to qa. */
+static struct ibv_sge race_sa, race_sb;
+static struct ibv_recv_wr race_a, race_b;
+static int race_ra = -1, race_rb = -1;
+static void *post_a(void *a) { (void)a; struct ibv_recv_wr *rb; __atomic_store_n(&race_ra, qa->context->ops.post_recv(qa, &race_a, &rb), __ATOMIC_SEQ_CST); return NULL; }
+static void *post_b(void *a) { (void)a; struct ibv_recv_wr *rb; __atomic_store_n(&race_rb, qa->context->ops.post_recv(qa, &race_b, &rb), __ATOMIC_SEQ_CST); return NULL; }
+/* qb writes with immediate data to qa: the receive at the head of qa's
+ * queue completes; 1 if NCCL polls its completion (wr_id 7). */
+static int complete_one(void)
+{
+    struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+    struct ibv_send_wr w = { .wr_id = 12, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE_WITH_IMM, .imm_data = 5,
+                             .wr = { .rdma = { (uintptr_t)buf + 48, mr->rkey } } }, *b;
+    if (qb->context->ops.post_send(qb, &w, &b)) return 0;
+    struct ibv_wc wc[8];
+    int ok = 0, n = cq->context->ops.poll_cq(cq, 8, wc);
+    for (int i = 0; i < n; i++) ok += wc[i].wr_id == 7 && wc[i].status == IBV_WC_SUCCESS && (wc[i].opcode & IBV_WC_RECV);
+    return ok;
+}
+/* smallstack: one chain of receives, then one of sends, posted from a
+ * thread with a 16 KiB stack, as an application thread may have. */
+#define BIG 4096
+static struct ibv_recv_wr big_r[BIG], *big_rb;
+static struct ibv_send_wr big_s[BIG], *big_sb;
+static struct ibv_sge big_sg;
+static struct ibv_qp *big_qp;
+static int big_rr, big_sr;
+static void *post_big(void *a)
+{
+    (void)a;
+    big_rb = NULL, big_sb = NULL;
+    big_rr = big_qp->context->ops.post_recv(big_qp, big_r, &big_rb);
+    big_sr = big_qp->context->ops.post_send(big_qp, big_s, &big_sb);
+    return NULL;
+}
+static int post_small_stack(struct ibv_qp *q)
+{
+    pthread_attr_t at;
+    pthread_t th;
+    big_qp = q;
+    pthread_attr_init(&at);
+    if (pthread_attr_setstacksize(&at, 16384)) return -1;
+    if (pthread_create(&th, &at, post_big, NULL)) return -1;
+    pthread_join(th, NULL);
+    pthread_attr_destroy(&at);
+    return 0;
 }
 static void *leave_later(void *a) { (void)a; usleep(100000); __atomic_sub_fetch(&inflight, 1, __ATOMIC_SEQ_CST); return NULL; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -860,6 +979,190 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "rtrfence") || !strcmp(c, "rtrgidfail")) {
+        /* NCCL connects a new queue pair qc to qd with GID index 4, which
+         * nothing has read yet. rtrfence: the move to RTR is in the provider
+         * when a fence starts; once the fence has accepted, the address of
+         * qc must be recorded (the exchange sends it). rtrgidfail: the GID
+         * cannot be read after the move; the fence must refuse. */
+        up(1);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        ibv_modify_qp(qd, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        rtr_qp = qc; rtr_dest = qd->qp_num;
+        struct vctx *vc = (struct vctx *)ctx;
+        if (!strcmp(c, "rtrgidfail")) {
+            fake_gid_fail(1);
+            rtr_t(NULL);
+            int f = nvsnap_ibv_fence(rep, sizeof(rep));
+            printf("modify=%d fence=%d\n", rtr_rc, f);
+            printf("reply: %s\n", rep);
+            nvsnap_ibv_open();
+            return 0;
+        }
+        fake_modify_block(1);
+        pthread_create(&t, NULL, rtr_t, NULL);
+        /* Both orders must be seen (the test asserts them): the move in the
+         * provider, then the fence waiting for it. Otherwise the address
+         * could be recorded before the fence starts, and the case proves
+         * nothing. */
+        for (int i = 0; i < 5000 && !fake_modify_in(); i++) usleep(1000);
+        int modify_in = fake_modify_in();
+        fence_rc = 99;
+        pthread_create(&t2, NULL, fence_t, NULL);
+        for (int i = 0; modify_in && i < 5000 && !__atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int drain_wait = __atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST);
+        printf("modify_in=%d drain_wait=%d\n", modify_in, drain_wait);
+        fake_modify_block(0);
+        pthread_join(t2, NULL);
+        int cached = 0;
+        pthread_mutex_lock(&omu);
+        for (int i = 0; i < vc->n_gids; i++) cached |= vc->gids[i].port == 1 && vc->gids[i].index == 4;
+        pthread_mutex_unlock(&omu);
+        printf("fence=%d recorded=%d\n", fence_rc, cached);
+        nvsnap_ibv_open();
+        pthread_join(t, NULL);
+        return 0;
+    }
+    if (!strcmp(c, "refusedestroy")) {
+        /* The provider refuses each destroy once: the completion queue and
+         * the protection domain while queue pairs use them, the queue pair
+         * and the registration by a knob. Each object must stay tracked
+         * (and the queue pair keep its receives), so NCCL can destroy it
+         * later and a suspend still sees it; then every destroy succeeds. */
+        up(1);
+        struct ibv_recv_wr rw = { .wr_id = 5 }, *rb;
+        qa->context->ops.post_recv(qa, &rw, &rb);
+#define TRACKED(arr, n, o) ({ int f_ = 0; for (int i_ = 0; i_ < (n); i_++) f_ |= (void *)(arr)[i_] == (void *)(o); f_; })
+        int rcq = ibv_destroy_cq(cq), rpd = ibv_dealloc_pd(pd);
+        fake_fail_destroy(1); int rqp = ibv_destroy_qp(qa);
+        fake_fail_dereg(1); int rmr = ibv_dereg_mr(mr);
+        struct vqp *va = (struct vqp *)qa;
+        int slot_kept = va->slot < 0 || __atomic_load_n(&qslots[va->slot / QCHUNK][va->slot % QCHUNK], __ATOMIC_SEQ_CST) == va;
+        printf("refused=%d%d%d%d tracked=%d%d%d%d qp_slot=%d qp_receives=%d\n", rcq != 0, rpd != 0, rqp != 0, rmr != 0,
+               TRACKED(cqs, n_cqs, cq), TRACKED(pds, n_pds, pd), TRACKED(qps, n_qps, qa), TRACKED(mrs, n_mrs, mr),
+               slot_kept, va->n_recvs);
+        fflush(stdout);
+        /* One statement each: the operands of | are not sequenced, and a
+         * completion queue or domain still in use is refused. */
+        int again = ibv_destroy_qp(qa);
+        again |= ibv_destroy_qp(qb);
+        again |= ibv_dereg_mr(mr);
+        again |= ibv_destroy_cq(cq);
+        again |= ibv_dealloc_pd(pd);
+        printf("again=%d left=%d%d%d%d\n", again, n_cqs, n_pds, n_qps, n_mrs);
+        return 0;
+    }
+    if (!strcmp(c, "dupwrid")) {
+        /* Receive A is outstanding as wr_id 7; the provider rejects receive
+         * B, also wr_id 7 (an unknown key). A must stay recorded, B not. */
+        up(1);
+        struct ibv_sge sa = { (uintptr_t)buf, 4, mr->lkey }, sb = { (uintptr_t)buf + 32, 4, 0xdead };
+        struct ibv_recv_wr a = { .wr_id = 7, .sg_list = &sa, .num_sge = 1 }, b = { .wr_id = 7, .sg_list = &sb, .num_sge = 1 }, *rb;
+        struct vqp *q = (struct vqp *)qa;
+        int n0 = q->n_recvs;
+        qa->context->ops.post_recv(qa, &a, &rb);
+        int rej = qa->context->ops.post_recv(qa, &b, &rb) != 0 && rb == &b;
+        int kept_a = 0, kept_b = 0;
+        for (int i = 0; i < q->n_recvs; i++)
+            if (q->recvs[i].wr_id == 7) kept_a += q->recvs[i].sg[0].addr == sa.addr, kept_b += q->recvs[i].sg[0].addr == sb.addr;
+        printf("rejected=%d added=%d kept_a=%d kept_b=%d\n", rej, q->n_recvs - n0, kept_a, kept_b);
+        return 0;
+    }
+    if (!strcmp(c, "dupwridrace")) {
+        /* Thread A posts receive A as wr_id 7 (a key the provider rejects)
+         * and stays in the provider. Thread B posts receive B, also wr_id
+         * 7, which completes; then A's post returns its error. Nothing may
+         * stay recorded: B completed, A was never posted. */
+        up(1);
+        race_sa = (struct ibv_sge){ (uintptr_t)buf + 32, 4, 0xdead };
+        race_sb = (struct ibv_sge){ (uintptr_t)buf, 4, mr->lkey };
+        race_a = (struct ibv_recv_wr){ .wr_id = 7, .sg_list = &race_sa, .num_sge = 1 };
+        race_b = (struct ibv_recv_wr){ .wr_id = 7, .sg_list = &race_sb, .num_sge = 1 };
+        struct vqp *q = (struct vqp *)qa;
+        int n0 = q->n_recvs;
+        fake_recv_hold();
+        pthread_create(&t, NULL, post_a, NULL);
+        for (int i = 0; i < 5000 && !fake_recv_in(); i++) usleep(1000);
+        int a_in = fake_recv_in();
+        __atomic_store_n(&lock_watch, &q->rmu, __ATOMIC_SEQ_CST);
+        pthread_create(&t2, NULL, post_b, NULL);
+        /* B reaches the queue pair's receive lock while A is in the
+         * provider and must wait there (A holds it across the provider
+         * call): seen, not inferred from B being slow. */
+        for (int i = 0; i < 5000 && !__atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST) &&
+                        __atomic_load_n(&race_rb, __ATOMIC_SEQ_CST) < 0; i++) usleep(1000);
+        int b_waits = __atomic_load_n(&lock_contended, __ATOMIC_SEQ_CST) && __atomic_load_n(&race_rb, __ATOMIC_SEQ_CST) < 0;
+        __atomic_store_n(&lock_watch, NULL, __ATOMIC_SEQ_CST);
+        int b_first = __atomic_load_n(&race_rb, __ATOMIC_SEQ_CST) == 0;
+        int done = b_first ? complete_one() : 0;
+        fake_recv_go();
+        pthread_join(t, NULL);
+        pthread_join(t2, NULL);
+        if (!b_first) done = complete_one();
+        int left_b = 0;
+        for (int i = 0; i < q->n_recvs; i++) left_b += q->recvs[i].sg[0].addr == race_sb.addr;
+        printf("a_in=%d b_waits=%d a_rejected=%d b_posted=%d b_done_before_a=%d completed=%d records=%d left_b=%d provider=%d\n",
+               a_in, b_waits, race_ra != 0, race_rb == 0, b_first, done, q->n_recvs - n0, left_b, fake_qp_receives(q->real));
+        return 0;
+    }
+    if (!strcmp(c, "smallstack")) {
+        /* 4,096 receives and 4,096 sends in one post each, from a 16 KiB
+         * stack: before a checkpoint, then with keys translated (after a
+         * restore). The fake holds 64 receives: it rejects the 65th on. */
+        up(1);
+        big_sg = (struct ibv_sge){ (uintptr_t)buf, 0, mr->lkey };
+        for (int i = 0; i < BIG; i++) {
+            big_r[i] = (struct ibv_recv_wr){ .wr_id = i, .next = i + 1 < BIG ? &big_r[i + 1] : NULL,
+                                             .sg_list = &big_sg, .num_sge = 1 };
+            big_s[i] = (struct ibv_send_wr){ .wr_id = i, .next = i + 1 < BIG ? &big_s[i + 1] : NULL, .sg_list = &big_sg,
+                                             .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                                             .wr = { .rdma = { (uintptr_t)buf, mr->rkey } } };
+        }
+        struct ibv_qp *on[2] = { qa, qb };
+        for (int t = 0; t < 2; t++) {
+            __atomic_store_n(&translated, t, __ATOMIC_SEQ_CST);
+            int s0 = fake_sends();
+            if (post_small_stack(on[t])) { printf("no 16 KiB thread\n"); return 1; }
+            printf("t%d_recv_rc=%d t%d_recv_bad=%ld t%d_recorded=%d t%d_posted=%d t%d_send_rc=%d t%d_send_bad=%d t%d_sends=%d\n",
+                   t, big_rr, t, big_rb ? (long)(big_rb - big_r) : -1L, t, ((struct vqp *)on[t])->n_recvs,
+                   t, fake_qp_receives(((struct vqp *)on[t])->real), t, big_sr, t, big_sb != NULL, t, fake_sends() - s0);
+        }
+        return 0;
+    }
+    if (!strcmp(c, "nomem")) {
+        /* The library cannot allocate: a post is refused whole, as a
+         * provider refuses one (an error, bad_wr at the first request),
+         * with nothing recorded or posted. */
+        up(1);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr rw[64];
+        struct ibv_send_wr sw[64];
+        for (int i = 0; i < 64; i++) {
+            rw[i] = (struct ibv_recv_wr){ .wr_id = i, .next = i + 1 < 64 ? &rw[i + 1] : NULL, .sg_list = &sg, .num_sge = 1 };
+            sw[i] = (struct ibv_send_wr){ .wr_id = i, .next = i + 1 < 64 ? &sw[i + 1] : NULL, .sg_list = &sg, .num_sge = 1,
+                                          .opcode = IBV_WR_RDMA_WRITE, .wr = { .rdma = { (uintptr_t)buf, mr->rkey } } };
+        }
+        for (int t = 0; t < 2; t++) {
+            struct ibv_recv_wr *rb = NULL;
+            struct ibv_send_wr *sb = NULL;
+            __atomic_store_n(&translated, t, __ATOMIC_SEQ_CST);
+            int s0 = fake_sends();
+            __atomic_store_n(&fail_alloc, 1, __ATOMIC_SEQ_CST);
+            int rr = qa->context->ops.post_recv(qa, rw, &rb);
+            int sr = t ? qa->context->ops.post_send(qa, sw, &sb) : ENOMEM;
+            __atomic_store_n(&fail_alloc, 0, __ATOMIC_SEQ_CST);
+            int sent_now = fake_sends() - s0;
+            printf("t%d_recv_rc=%d t%d_recv_bad_first=%d t%d_recorded=%d t%d_posted=%d",
+                   t, rr, t, rb == rw, t, ((struct vqp *)qa)->n_recvs, t, fake_qp_receives(((struct vqp *)qa)->real));
+            if (t) printf(" t1_send_rc=%d t1_send_bad_first=%d t1_sends=%d", sr, sb == sw, sent_now);
+            printf("\n");
+        }
         return 0;
     }
     if (!strcmp(c, "failedwc")) {
@@ -1399,6 +1702,36 @@ int main(int argc, char **argv)
         printf("fence=%d\n", nvsnap_ibv_fence(rep, sizeof(rep)));
         return 0;
     }
+    if (!strcmp(c, "sge5nomem")) {
+        /* A receive with five scatter entries the library refuses for want
+         * of memory (nothing recorded or posted), then a valid one: the
+         * refused one never reached the queue, so the fence goes on. */
+        up(1);
+        struct ibv_sge sg[5] = { { (uintptr_t)buf, 4, mr->lkey } };
+        for (int i = 1; i < 5; i++) sg[i] = sg[0];
+        struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 }, ok = { .wr_id = 10, .sg_list = sg, .num_sge = 1 }, *rb;
+        __atomic_store_n(&fail_alloc, 1, __ATOMIC_SEQ_CST);
+        int r1 = qb->context->ops.post_recv(qb, &rw, &rb);
+        __atomic_store_n(&fail_alloc, 0, __ATOMIC_SEQ_CST);
+        int r2 = qb->context->ops.post_recv(qb, &ok, &rb);
+        printf("refused=%d posted=%d fence=%d\n", r1 == ENOMEM, r2 == 0, nvsnap_ibv_fence(rep, sizeof(rep)));
+        return 0;
+    }
+    if (!strcmp(c, "sge5full")) {
+        /* The receive queue is full (the fake holds 64): the provider
+         * rejects a five-entry receive. The 64 it accepted are fenced as
+         * usual; the rejected one never reached the queue. */
+        up(1);
+        struct ibv_sge sg[5] = { { (uintptr_t)buf, 4, mr->lkey } };
+        for (int i = 1; i < 5; i++) sg[i] = sg[0];
+        struct ibv_recv_wr one = { .wr_id = 10, .sg_list = sg, .num_sge = 1 }, *rb;
+        int acc = 0;
+        for (int i = 0; i < 64; i++) acc += qb->context->ops.post_recv(qb, &one, &rb) == 0;
+        struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
+        int rej = qb->context->ops.post_recv(qb, &rw, &rb) != 0 && rb == &rw;
+        printf("accepted=%d rejected=%d fence=%d\n", acc, rej, nvsnap_ibv_fence(rep, sizeof(rep)));
+        return 0;
+    }
     if (!strcmp(c, "openrace")) {
         /* An open that has checked the doomed state, and not yet let the
          * calls go, when the release (state lock busy) dooms the process:
@@ -1499,7 +1832,11 @@ int main(int argc, char **argv)
         struct ibv_sge sg[5] = { { (uintptr_t)buf, 4, mr->lkey } };
         for (int i = 1; i < 5; i++) sg[i] = sg[0];
         struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
-        recv_add((struct vqp *)qb, &rw);
+        uint64_t first;
+        pthread_mutex_lock(&((struct vqp *)qb)->rmu);
+        recv_add((struct vqp *)qb, &rw, 1, &first);
+        recv_wide(&rw, NULL);  /* as w_post_recv, once the provider accepted it */
+        pthread_mutex_unlock(&((struct vqp *)qb)->rmu);
         leave();
         pthread_join(t, NULL);
         printf("fence=%d\n", fence_rc);
@@ -1812,6 +2149,63 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["fence_again"], "0", out)
         self.assertEqual(out["markers_to_nccl"], "0", "a fence write's completion went to NCCL")
 
+    def test_address_of_a_queue_pair_connecting_during_the_fence_is_recorded(self):
+        out = self.probe("rtrfence")
+        self.assertEqual((out["modify_in"], out["drain_wait"]), ("1", "1"),
+                         "the fence did not start while the move to RTR was in the provider: %s" % self.probe_stdout)
+        self.assertEqual(out["fence"], "0", self.probe_stdout)
+        self.assertEqual(out["recorded"], "1", "the fence accepted a queue pair at RTR whose GID was not recorded")
+
+    def test_address_that_cannot_be_read_refuses_the_checkpoint(self):
+        out = self.probe("rtrgidfail")
+        self.assertEqual(out["modify"], "0", self.probe_stdout)
+        self.assertNotEqual(out["fence"], "0", "a queue pair whose GID could not be read was checkpointed")
+        self.assertIn("address", self.probe_stdout)
+
+    def test_refused_destroy_keeps_the_object_tracked(self):
+        out = self.probe("refusedestroy")
+        self.assertEqual(out["refused"], "1111", out)
+        self.assertEqual((out["tracked"], out["qp_slot"], out["qp_receives"]), ("1111", "1", "1"),
+                         "a destroy the provider refused dropped the object's tracking (cq, pd, qp, mr)")
+        self.assertEqual((out["again"], out["left"]), ("0", "0000"), self.probe_stdout)
+
+    def test_rejected_receive_keeps_an_older_one_with_the_same_wr_id(self):
+        out = self.probe("dupwrid")
+        self.assertEqual(out["rejected"], "1", out)
+        self.assertEqual((out["added"], out["kept_a"], out["kept_b"]), ("1", "1", "0"),
+                         "a rejected receive removed the outstanding one with its wr_id")
+
+    def test_receive_completed_during_a_rejected_post_is_retired(self):
+        # Two threads post a receive with the same wr_id; the second
+        # completes while the first is still in the provider, which then
+        # rejects it. Only the rejected receive's record may go, and the
+        # completion must retire the completed one's: a record left behind
+        # is a receive a restore posts again over a reused buffer.
+        out = self.probe("dupwridrace")
+        self.assertEqual(out["b_waits"], "1", "B did not wait on the receive lock while A was in the provider: %s" % out)
+        self.assertEqual((out["a_in"], out["a_rejected"], out["b_posted"], out["completed"]), ("1", "1", "1", "1"), out)
+        self.assertEqual((out["records"], out["left_b"], out["provider"]), ("0", "0", "0"),
+                         "a completed receive stayed recorded for a restore to post again: %s" % out)
+
+    def test_long_chains_post_from_a_small_stack(self):
+        # 4,096 receives and 4,096 sends, each in one post, from a thread
+        # with a 16 KiB stack: no copy or record sized by the chain may be on
+        # the caller's stack. The fake holds 64 receives and refuses the rest.
+        out = self.probe("smallstack")
+        for t in ("t0", "t1"):
+            self.assertEqual((out[t + "_recv_rc"], out[t + "_recv_bad"]), (str(errno.EINVAL), "64"), out)
+            self.assertEqual((out[t + "_recorded"], out[t + "_posted"]), ("64", "64"), out)
+            self.assertEqual((out[t + "_send_rc"], out[t + "_send_bad"]), ("0", "0"), out)
+            self.assertEqual(out[t + "_sends"], "4096", "the provider did not get the whole send chain: %s" % out)
+
+    def test_post_that_cannot_allocate_is_refused_whole(self):
+        out = self.probe("nomem")
+        for t in ("t0", "t1"):
+            self.assertEqual((out[t + "_recv_rc"], out[t + "_recv_bad_first"]), (str(errno.ENOMEM), "1"), out)
+            self.assertEqual((out[t + "_recorded"], out[t + "_posted"]), ("0", "0"), out)
+        self.assertEqual((out["t1_send_rc"], out["t1_send_bad_first"]), (str(errno.ENOMEM), "1"), out)
+        self.assertEqual(out["t1_sends"], "0", "a refused send chain reached the provider: %s" % out)
+
     def test_failed_completion_refuses_the_checkpoint(self):
         out = self.probe("failedwc")
         self.assertEqual((out["polled"], out["status_failed"]), ("1", "1"), out)
@@ -2007,6 +2401,20 @@ class Ibv(unittest.TestCase):
 
     def test_receive_with_too_many_entries_refuses_the_checkpoint(self):
         self.assertNotEqual(self.probe("sge5")["fence"], "0")
+
+    def test_wide_receive_refused_for_memory_does_not_refuse_the_checkpoint(self):
+        # Hostile app: a five-entry receive the library refuses (ENOMEM,
+        # nothing recorded or posted), then a valid one. Before, the
+        # refused one marked the process uncheckpointable for good.
+        out = self.probe("sge5nomem")
+        self.assertEqual((out["refused"], out["posted"], out["fence"]), ("1", "1", "0"), out)
+
+    def test_wide_receive_rejected_by_a_full_queue_does_not_refuse_the_checkpoint(self):
+        # The provider's receive queue is full and it rejects a five-entry
+        # receive: nothing of it is outstanding. Before, it marked the
+        # process uncheckpointable for good; the accepted ones must fence.
+        out = self.probe("sge5full")
+        self.assertEqual((out["accepted"], out["rejected"], out["fence"]), ("64", "1", "0"), out)
 
     def test_release_refused_after_the_fence_keeps_nccl_held(self):
         out = self.probe("refusefenced")

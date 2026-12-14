@@ -218,6 +218,25 @@ func TestAFullSpoolGivesUpAPartlyDeliveredSegmentAfterItsHoldEndsBeforeAProbe(t 
 	}
 }
 
+func TestGiveUpClearsOnlyItsSegmentsSoloState(t *testing.T) {
+	f := newGiveUpFixture(t, 2, 0)
+	f.confirmIn(t, 0, "secondary")
+	f.holdPrimary(t, time.Now())
+	f.u.solo = map[string]bool{f.segments[0].ID: true, f.segments[1].ID: true}
+	if err := f.u.giveUp(f.segments[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if !f.gone(0) {
+		t.Fatal("given-up segment was not cleaned up")
+	}
+	if f.u.isSolo(f.segments[0].ID) {
+		t.Fatal("given-up segment leaked solo state")
+	}
+	if !f.u.isSolo(f.segments[1].ID) {
+		t.Fatal("give-up cleared an unfinished segment's solo state")
+	}
+}
+
 // Once primary has worked again after its hold, the segment it still owes
 // is sent soon, so it is no longer given up.
 func TestAFullSpoolKeepsAPartlyDeliveredSegmentOnceItsDestinationWorksAgain(t *testing.T) {

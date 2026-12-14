@@ -144,9 +144,8 @@ type Segment struct {
 	// destination with ResendsTo. Preparing the segment again keeps it.
 	UnconfirmedResends int `json:"unconfirmed_resends,omitempty"`
 	// DestinationResends splits UnconfirmedResends by destination. The
-	// uploader sends a destination's work again this way at most once; each
-	// operator release of a stranded batch adds one. Preparing the segment
-	// again keeps it.
+	// initial automatic resend and each automatic or operator release of a
+	// stranded batch add one. Preparing the segment again keeps it.
 	DestinationResends map[string]int `json:"destination_resends,omitempty"`
 	// Faults counts this segment's failures that were not of the whole
 	// backend: the failures that count toward its quarantine threshold. It
@@ -269,8 +268,9 @@ var batchTransitions = map[State][]State{
 	// One with a receipt is aged like a submitted job, so it can be stranded.
 	StateAmbiguous: {StateSubmitting, StateReleased, StateConfirmed, StateRetryWait, StateStranded},
 	StateSubmitted: {StateConfirmed, StateAmbiguous, StateStranded, StateReleased},
-	// A stranded batch is never sent again automatically. An operator
-	// release moves it to Released outside this table.
+	// A stranded batch stays pinned until a late success or an explicit
+	// ReleaseStranded call. Operator and eligible automatic releases use
+	// that counted move outside this table.
 	StateStranded: {StateConfirmed},
 }
 

@@ -131,10 +131,10 @@ func TestPoolSlotForRestoreWithoutPool(t *testing.T) {
 func TestPoolSlotForCapture(t *testing.T) {
 	ctx := context.Background()
 	c := (&Agent{kubeClient: k8sfake.NewSimpleClientset(poolRecord("cfg", "10.0.0.1", 111), poolRecord("cfg-s1", "10.0.0.2", 222))}).criuRestorer()
-	if got, ok := c.poolSlotForCapture(ctx, "cfg", nil); !ok || got != "cfg-s2" {
+	if got, ok, err := c.poolSlotForCapture(ctx, "cfg", "", nil); err != nil || !ok || got != "cfg-s2" {
 		t.Fatalf("two slots taken: %q %v, want cfg-s2", got, ok)
 	}
-	if got, ok := c.poolSlotForCapture(ctx, "cfg", func(d map[string]string) bool { return d["kubeRegistrations.0"] != "" && d["size"] == "1" }); !ok || got != "cfg" {
+	if got, ok, err := c.poolSlotForCapture(ctx, "cfg", "", func(d map[string]string) bool { return d["kubeRegistrations.0"] != "" && d["size"] == "1" }); err != nil || !ok || got != "cfg" {
 		t.Fatalf("slot 0 replaceable: %q %v, want cfg", got, ok)
 	}
 	full := []runtime.Object{}
@@ -142,7 +142,7 @@ func TestPoolSlotForCapture(t *testing.T) {
 		full = append(full, poolRecord(poolSlotKey("cfg", k), "10.0.0.1", int64(100+k)))
 	}
 	c = (&Agent{kubeClient: k8sfake.NewSimpleClientset(full...)}).criuRestorer()
-	if got, ok := c.poolSlotForCapture(ctx, "cfg", nil); ok {
+	if got, ok, err := c.poolSlotForCapture(ctx, "cfg", "", nil); err != nil || ok {
 		t.Fatalf("full pool: %q", got)
 	}
 }

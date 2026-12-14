@@ -52,6 +52,7 @@ fn test_state() -> AppState {
         prefill_tokens_per_s: 0.0,
         request_slots: None,
         health_delay: Duration::ZERO,
+        health_hangs_at: None,
         kv_cache: Arc::new(Mutex::new(KvCacheState::new(0))),
         engine: None,
         stats_events: test_stats_events(),
@@ -1944,4 +1945,21 @@ async fn dropping_an_engine_request_frees_its_slot() {
     tokio::time::timeout(Duration::from_millis(100), waiting.first_token())
         .await
         .expect("the cancelled request's slot serves the waiting request");
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_stops_answering_at_the_configured_time() {
+    let state = AppState {
+        health_hangs_at: Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        ..test_state()
+    };
+    assert_eq!(health(State(state.clone())).await, "ok");
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), health(State(state)))
+            .await
+            .is_err(),
+        "/health should not answer once it hangs"
+    );
 }

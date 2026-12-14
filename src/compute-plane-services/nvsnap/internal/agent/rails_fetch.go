@@ -170,7 +170,7 @@ const (
 	railsDefaultPort        = 9890
 	railsDefaultConnections = 32
 	railsDefaultMaxSources  = 2
-	railsDefaultKeepFree    = 10
+	railsDefaultKeepFree    = 20
 	// railsDefaultMinBytes: the HTTP peers move 16 GiB in about 3 s; a
 	// rails pod takes 10 s or more to start (docs/design/
 	// RAILS-FETCH-CONCURRENCY.md, step 1).

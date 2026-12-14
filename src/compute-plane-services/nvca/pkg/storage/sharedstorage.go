@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -63,6 +64,10 @@ const (
 	readOnlyDirMode   = "0555"
 	readOnlyFileMode  = "0444"
 	smbGID            = uint16(1000)
+
+	// smbServerNotReadyRequeueDelay is how often a not ready SMB server pod of a ready StorageRequest is checked.
+	// Pod updates also trigger a reconcile, so recovery is seen sooner.
+	smbServerNotReadyRequeueDelay = 10 * time.Second
 
 	conditionTypeTaskDataStorageClassAvailable = "TaskDataStorageClassAvailable"
 	conditionReasonStorageClassFound           = "StorageClassFound"
@@ -408,13 +413,25 @@ func (r *Reconciler) doSharedStorageSMB(ctx context.Context,
 			log.Error(err, "Non-transient error getting SMB server pod")
 			return reconcile.Result{}, err
 		}
-		// If the pod is no longer ready, fail the storage request
-		if !nvcak8sutil.IsPodReady(smbPod.Status) {
-			rerr = fmt.Errorf("%s pod is not in a ready state any longer", smbPod.Name)
-			log.Error(rerr, "pod is not in a ready state any longer, marking as failed")
+		// A pod that is going away or has stopped loses its IP and in-memory share data, so it cannot recover.
+		if smbPod.DeletionTimestamp != nil || smbPod.Status.Phase == corev1.PodFailed || smbPod.Status.Phase == corev1.PodSucceeded {
+			rerr = fmt.Errorf("%s pod is no longer running (phase %s, deleting %t)",
+				smbPod.Name, smbPod.Status.Phase, smbPod.DeletionTimestamp != nil)
+			log.Error(rerr, "pod is no longer running, marking as failed")
 			stCopy.Status.Phase = nvcav1new.StorageFailed
 			goto done
 		}
+		if !nvcak8sutil.IsPodReady(smbPod.Status) {
+			res, err := r.checkSMBServerNotReady(ctx, st, stCopy, smbPod)
+			if err != nil {
+				rerr = err
+				log.Error(rerr, "pod is not in a ready state any longer, marking as failed")
+				stCopy.Status.Phase = nvcav1new.StorageFailed
+				goto done
+			}
+			return res, nil
+		}
+		r.markSMBServerReadyAgain(ctx, st, stCopy)
 	case nvcav1new.StorageFailed:
 	case nvcav1new.StorageRuntimeError:
 	default:
@@ -430,6 +447,91 @@ done:
 	}
 
 	return reconcile.Result{}, rerr
+}
+
+// checkSMBServerNotReady tolerates the SMB server pod of a ready StorageRequest being not ready, for example while
+// its container restarts. The pod keeps its IP and its in-memory share data, so clients reconnect once it is ready
+// again. It returns an error once the pod has been not ready for longer than SMBServerNotReadyTolerance.
+func (r *Reconciler) checkSMBServerNotReady(ctx context.Context, st, stCopy *nvcav1new.StorageRequest,
+	pod *corev1.Pod,
+) (reconcile.Result, error) {
+	log := logf.FromContext(ctx)
+	tolerance := r.smbServerNotReadyTolerance()
+	now := r.nowFunc()
+
+	msg := fmt.Sprintf("%s pod is not ready%s, shared storage fails if it is not ready again within %s",
+		pod.Name, smbServerRestartInfo(pod), tolerance)
+	cond := meta.FindStatusCondition(stCopy.Status.Conditions, ConditionTypeSMBServerReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ConditionReasonPodNotReady {
+		meta.RemoveStatusCondition(&stCopy.Status.Conditions, ConditionTypeSMBServerReady)
+		meta.SetStatusCondition(&stCopy.Status.Conditions, metav1.Condition{
+			Type:               ConditionTypeSMBServerReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             ConditionReasonPodNotReady,
+			Message:            msg,
+			LastTransitionTime: metav1.NewTime(now),
+		})
+		log.Info("SMB server pod is not ready, waiting for it to recover", "tolerance", tolerance.String(), "message", msg)
+		r.recordEvent(st, corev1.EventTypeWarning, "SMBServerNotReady", msg)
+		return reconcile.Result{RequeueAfter: smbServerNotReadyRequeueDelay}, nil
+	}
+
+	// The condition message is the failure reported to the instance, so it is updated in place, keeping
+	// LastTransitionTime: on a new restart, and with the final cause once the tolerance has passed.
+	if notReadyFor := now.Sub(cond.LastTransitionTime.Time); notReadyFor > tolerance {
+		rerr := fmt.Errorf("%s pod has not been ready for %s%s",
+			pod.Name, notReadyFor.Round(time.Second), smbServerRestartInfo(pod))
+		cond.Message = rerr.Error()
+		return reconcile.Result{}, rerr
+	}
+	cond.Message = msg
+	return reconcile.Result{RequeueAfter: smbServerNotReadyRequeueDelay}, nil
+}
+
+// markSMBServerReadyAgain clears a PodNotReady SMBServerReady condition once the SMB server pod is ready again.
+func (r *Reconciler) markSMBServerReadyAgain(ctx context.Context, st, stCopy *nvcav1new.StorageRequest) {
+	cond := meta.FindStatusCondition(stCopy.Status.Conditions, ConditionTypeSMBServerReady)
+	if cond == nil || cond.Reason != ConditionReasonPodNotReady {
+		return
+	}
+	notReadyFor := r.nowFunc().Sub(cond.LastTransitionTime.Time).Round(time.Second)
+	meta.SetStatusCondition(&stCopy.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeSMBServerReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             ConditionReasonPodReady,
+		LastTransitionTime: metav1.NewTime(r.nowFunc()),
+	})
+	msg := fmt.Sprintf("%s pod is ready again after %s", SMBServerPodName, notReadyFor)
+	logf.FromContext(ctx).Info("SMB server pod recovered", "notReadyFor", notReadyFor.String())
+	r.recordEvent(st, corev1.EventTypeNormal, "SMBServerRecovered", msg)
+}
+
+// smbServerRestartInfo describes the last restart of the SMB server container, or returns "" if it has not restarted.
+func smbServerRestartInfo(pod *corev1.Pod) string {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != SMBServerContainerName || cs.RestartCount == 0 {
+			continue
+		}
+		info := fmt.Sprintf(" (container %s restarted %d times", cs.Name, cs.RestartCount)
+		if term := cs.LastTerminationState.Terminated; term != nil {
+			info += fmt.Sprintf(", last exit code %d, reason %q", term.ExitCode, term.Reason)
+		}
+		return info + ")"
+	}
+	return ""
+}
+
+func (r *Reconciler) smbServerNotReadyTolerance() time.Duration {
+	if r.k8sTimeConfig == nil || r.k8sTimeConfig.SMBServerNotReadyTolerance == 0 {
+		return (&nvcak8sutil.TimeConfig{}).Complete().SMBServerNotReadyTolerance
+	}
+	return r.k8sTimeConfig.SMBServerNotReadyTolerance
+}
+
+func (r *Reconciler) recordEvent(obj runtime.Object, eventType, reason, msg string) {
+	if r.eventRecorder != nil {
+		r.eventRecorder.Event(obj, eventType, reason, msg)
+	}
 }
 
 // setSMBServerPendingCondition records on the StorageRequest why a Pending SMB
@@ -900,7 +1002,12 @@ func newSMBPod(st *nvcav1new.StorageRequest, cfg nvcaconfig.Config) (*corev1.Pod
 						},
 					},
 					InitialDelaySeconds: 3,
+					TimeoutSeconds:      5,
+					PeriodSeconds:       10,
+					FailureThreshold:    3,
 				},
+				// A liveness failure restarts smbd and drops every client, so it allows about a minute
+				// of slow responses, for example from a busy server, before restarting.
 				LivenessProbe: &corev1.Probe{
 					ProbeHandler: corev1.ProbeHandler{
 						TCPSocket: &corev1.TCPSocketAction{
@@ -908,6 +1015,9 @@ func newSMBPod(st *nvcav1new.StorageRequest, cfg nvcaconfig.Config) (*corev1.Pod
 						},
 					},
 					InitialDelaySeconds: 30,
+					TimeoutSeconds:      5,
+					PeriodSeconds:       10,
+					FailureThreshold:    6,
 				},
 				Resources: *smbResources.DeepCopy(),
 			},

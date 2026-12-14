@@ -882,6 +882,13 @@ fn decision_error(route: DecisionRoute, status: StatusCode, message: &str) -> Re
 }
 
 pub(crate) async fn health(State(state): State<AppState>) -> &'static str {
+    if state
+        .health_hangs_at
+        .is_some_and(|hangs_at| tokio::time::Instant::now() >= hangs_at)
+    {
+        // Like an engine whose health endpoint stopped answering.
+        std::future::pending::<()>().await;
+    }
     if !state.health_delay.is_zero() {
         tokio::time::sleep(state.health_delay).await;
     }

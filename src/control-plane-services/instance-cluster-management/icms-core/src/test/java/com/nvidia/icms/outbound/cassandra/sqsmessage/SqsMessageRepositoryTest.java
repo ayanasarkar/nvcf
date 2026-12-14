@@ -28,12 +28,18 @@ import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
 import com.nvidia.icms.integration.IntegrationTest;
 import com.nvidia.icms.outbound.cassandra.sqsmessage.entity.SqsMessageEntity;
 import com.nvidia.icms.outbound.cassandra.sqsmessage.entity.SqsMessageKey;
+import com.nvidia.icms.outbound.sqs.model.CapacityType;
+import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 
 class SqsMessageRepositoryTest extends IntegrationTest {
@@ -87,6 +93,82 @@ class SqsMessageRepositoryTest extends IntegrationTest {
 
         // Assert
         assertFalse(response.isPresent());
+    }
+
+    @ParameterizedTest
+    @EnumSource(CapacityType.class)
+    void update_independentZoneBatches_preservesBothRows(CapacityType capacityType)
+            throws Exception {
+        var first = SqsMessageEntity.builder()
+                .key(new SqsMessageKey(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID))
+                .acknowledgedInstances(2)
+                .zone("zone-a")
+                .status(SpotRequestStatusCode.PENDING_FULFILLMENT)
+                .creationTime(Instant.parse("2026-12-13T00:00:00Z"))
+                .cloudProvider("GFN")
+                .capacityType(capacityType)
+                .reservationId(capacityType == CapacityType.SPOT ? null : UUID.randomUUID())
+                .build();
+        var second = first.toBuilder()
+                .key(new SqsMessageKey(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID + "-b"))
+                .acknowledgedInstances(3)
+                .zone("zone-b")
+                .reservationId(capacityType == CapacityType.SPOT ? null : UUID.randomUUID())
+                .build();
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var firstWrite = executor.submit(() -> updateWhenReady(first, ready, start));
+            var secondWrite = executor.submit(() -> updateWhenReady(second, ready, start));
+            try {
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+            } finally {
+                start.countDown();
+            }
+            firstWrite.get(30, TimeUnit.SECONDS);
+            secondWrite.get(30, TimeUnit.SECONDS);
+        }
+
+        var batches = sqsMessageRepository.findByRequestId(DUMMY_REQUEST_ID);
+        assertEquals(2, batches.size());
+        assertEquals(5, batches.stream()
+                .mapToInt(SqsMessageEntity::getAcknowledgedInstances).sum());
+        for (var expected : List.of(first, second)) {
+            var persisted = sqsMessageRepository.findByRequestIdAndMessageBatchId(
+                    DUMMY_REQUEST_ID, expected.getKey().getMessageBatchId()).orElseThrow();
+            assertEquals(expected, persisted);
+        }
+    }
+
+    @Test
+    void update_existingBatch_preservesLegacyUpsertBehavior() {
+        var original = SqsMessageEntity.builder()
+                .key(new SqsMessageKey(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID))
+                .zone("zone-a")
+                .acknowledgedInstances(2)
+                .status(SpotRequestStatusCode.PENDING_FULFILLMENT)
+                .capacityType(CapacityType.RESERVED)
+                .reservationId(UUID.randomUUID())
+                .build();
+        sqsMessageRepository.update(original);
+        var updated = original.toBuilder()
+                .status(SpotRequestStatusCode.CANNOT_FULFILL)
+                .build();
+        sqsMessageRepository.update(updated);
+
+        assertEquals(updated, sqsMessageRepository.findByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID).orElseThrow());
+        assertEquals(1, sqsMessageRepository.findByRequestId(DUMMY_REQUEST_ID).size());
+    }
+
+    private Void updateWhenReady(
+            SqsMessageEntity entity, CountDownLatch ready, CountDownLatch start)
+            throws InterruptedException {
+        ready.countDown();
+        assertTrue(start.await(5, TimeUnit.SECONDS));
+        sqsMessageRepository.update(entity);
+        return null;
     }
 
     @Test

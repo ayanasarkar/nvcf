@@ -31,6 +31,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 )
@@ -349,6 +351,20 @@ func main() {
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
+	// Data on the image filesystem guard (internal/agent/data_fs_guard.go).
+	// The chart sets these through the environment, not flags, so that an
+	// older agent image, which has no such flags, ignores them instead of
+	// exiting on an unknown flag.
+	fsEnv := dataFSEnvDefaults()
+	imageStorageDir := flag.String("image-storage-dir", fsEnv.imageStorage,
+		"Host path of the container runtime's image storage (containerd root, or /var/lib/containers/storage on CRI-O); env NVSNAP_IMAGE_STORAGE_DIR. The agent does not run while a data directory shares its filesystem, unless that is also the kubelet's.")
+	kubeletRootDir := flag.String("kubelet-root-dir", fsEnv.kubeletRoot,
+		"Host path of the kubelet's root directory; env NVSNAP_KUBELET_ROOT_DIR. Data on the image filesystem is accepted when the kubelet's filesystem is that one too (one disk for both).")
+	hostRootDir := flag.String("host-root", "/host",
+		"Where the host's / is mounted in the agent container; the image storage and kubelet root are read under it, their symlinks resolved within it.")
+	allowDataOnImageFS := flag.Bool("allow-data-on-image-fs", fsEnv.allow,
+		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
+
 	flag.Parse()
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
@@ -401,6 +417,34 @@ func main() {
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
 
+	// Pod holds are recorded where a data root move cannot hide them, and
+	// recovered from earlier checkpoint directories too (env only, so an
+	// older image ignores them).
+	configurePodHolds(&config, os.Getenv, log.WithField("subsys", "pod-hold"))
+
+	// Before anything writes data: refuse to run with the data on the
+	// runtime's image filesystem. A blocked agent stays alive and not
+	// ready, so the pod shows why instead of restarting in a loop.
+	fsCheck := agent.DataFSCheck{
+		DataDirs:     config.DataDirs(),
+		ImageStorage: agent.ImageStorageCandidates(*imageStorageDir),
+		KubeletRoot:  *kubeletRootDir,
+		HostRoot:     *hostRootDir,
+		Allow:        *allowDataOnImageFS,
+	}
+	verdict := agent.CheckDataFS(fsCheck)
+	agent.ReportDataFS(verdict, fsCheck, log.WithField("subsys", "data-fs"))
+	agent.ReportDataFSSizes(fsCheck, log.WithField("subsys", "data-fs"))
+	if !verdict.Ready {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		kc := recordDataFSBlocked(ctx, config.NodeName, verdict, log.WithField("subsys", "data-fs"))
+		if err := runDataFSBlocked(ctx, config, verdict, kc, log.WithField("subsys", "data-fs"), agent.ServeDataFSBlocked); err != nil {
+			log.WithError(err).Fatal("data filesystem guard: serving probes failed")
+		}
+		return
+	}
+
 	a, err := agent.New(config)
 	if err != nil {
 		log.WithError(err).Fatal("Failed to create agent")
@@ -423,6 +467,64 @@ func main() {
 	}
 }
 
+// runDataFSBlocked runs a blocked agent: first it releases what an earlier
+// run held (frozen pods, cut-short dumps), then it serves the probes and
+// /metrics until ctx ends. It starts nothing new.
+func runDataFSBlocked(ctx context.Context, cfg agent.Config, v agent.DataFSVerdict, kc kubernetes.Interface,
+	log *logrus.Entry, serve func(context.Context, string, agent.DataFSVerdict) error) error {
+	agent.RecoverWhileBlocked(ctx, cfg, kc, log)
+	return serve(ctx, cfg.ListenAddr, v)
+}
+
+// recordDataFSBlocked records the guard's refusal as a Warning Event on the
+// node (agent.RecordDataFSBlockedEvent), best effort: a failure is logged
+// and the agent still serves its probes and /metrics. It returns the client
+// it made, nil when it could not make one.
+func recordDataFSBlocked(ctx context.Context, node string, v agent.DataFSVerdict, log logrus.FieldLogger) kubernetes.Interface {
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		log.WithError(err).Warn("data filesystem guard: no in-cluster config; node event not recorded")
+		return nil
+	}
+	kc, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		log.WithError(err).Warn("data filesystem guard: no Kubernetes client; node event not recorded")
+		return nil
+	}
+	ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := agent.RecordDataFSBlockedEvent(ectx, kc, node, v); err != nil {
+		log.WithError(err).Warn("data filesystem guard: node event not recorded")
+		return kc
+	}
+	log.Info("data filesystem guard: recorded Warning event NvsnapDataOnImageFS on the node")
+	return kc
+}
+
+// dataFSEnv is the data filesystem guard's settings from the environment,
+// the defaults of its flags.
+type dataFSEnv struct {
+	imageStorage, kubeletRoot string
+	allow                     bool
+}
+
+func dataFSEnvDefaults() dataFSEnv {
+	return dataFSEnv{
+		imageStorage: envOr("NVSNAP_IMAGE_STORAGE_DIR", "/var/lib/containerd"),
+		kubeletRoot:  envOr("NVSNAP_KUBELET_ROOT_DIR", "/var/lib/kubelet"),
+		allow:        os.Getenv("NVSNAP_ALLOW_DATA_ON_IMAGE_FS") == "true",
+	}
+}
+
+// envOr returns the environment variable key, or def when it is unset or
+// empty.
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
 // parseDurationEnv reads a Go duration string (e.g. "60s") from env key,
 // returning 0 if unset or unparseable. Used as the default for the
 // --replication-poll-interval flag so the env var can configure it directly.
@@ -433,4 +535,12 @@ func parseDurationEnv(key string) time.Duration {
 		}
 	}
 	return 0
+}
+
+// configurePodHolds sets where the records startup recovery reads are
+// kept (pod holds, capture markers), and the earlier checkpoint
+// directories, from the chart's env.
+func configurePodHolds(cfg *agent.Config, getenv func(string) string, log *logrus.Entry) {
+	cfg.RecordDir, cfg.PreviousCheckpointDirs = agent.RecordDirs(
+		getenv("NVSNAP_RECORD_DIR"), getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log)
 }

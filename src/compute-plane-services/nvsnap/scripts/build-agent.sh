@@ -483,6 +483,12 @@ sync_versions() {
     # images). Workloads now live in the workloads/ subdirectory; the
     # previous glob deploy/k8s/vllm-*.yaml silently missed nim/sglang/
     # trtllm and everything under workloads/.
+    # The path goes into a sed replacement and unquoted YAML: the chart's
+    # data path charset only (no #, &, spaces), so neither can misread it.
+    if [[ -n "${NVSNAP_CHECKPOINT_HOST_PATH:-}" && ! "$NVSNAP_CHECKPOINT_HOST_PATH" =~ ^/[A-Za-z0-9/._-]+$ ]]; then
+        echo "NVSNAP_CHECKPOINT_HOST_PATH=$NVSNAP_CHECKPOINT_HOST_PATH: use only letters, digits, /, ., _ and -" >&2
+        exit 1
+    fi
     sync_workload_manifest() {
         local manifest="$1"
         sed -i \
@@ -492,7 +498,7 @@ sync_versions() {
         # Restore manifests reference the agent's checkpoint hostPath.
         case "$(basename "$manifest")" in
             *restore*)
-                sed -i "s|path: /var/lib/.*/checkpoints|path: ${NVSNAP_CHECKPOINT_HOST_PATH}|" "$manifest"
+                sed -i -E "s#path: (\"?)/var/lib/[^\"]*checkpoints#path: \1${NVSNAP_CHECKPOINT_HOST_PATH}#" "$manifest"
                 ;;
         esac
     }
@@ -505,7 +511,7 @@ sync_versions() {
     # Server-side restore templates (used by the REST API + UI).
     for manifest in "${PROJECT_ROOT}"/internal/server/manifests/*restore*.yaml; do
         [ -f "$manifest" ] || continue
-        sed -i "s|path: /var/lib/.*/checkpoints|path: ${NVSNAP_CHECKPOINT_HOST_PATH}|" "$manifest"
+        sed -i -E "s#path: (\"?)/var/lib/[^\"]*checkpoints#path: \1${NVSNAP_CHECKPOINT_HOST_PATH}#" "$manifest"
     done
 
     # --- nvsnap-server.yaml: server image ---

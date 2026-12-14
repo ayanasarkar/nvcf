@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
 Copyright The Kubernetes Authors.
 
@@ -33,6 +30,10 @@ type FakeResourceV1beta2 struct {
 
 func (c *FakeResourceV1beta2) DeviceClasses() v1beta2.DeviceClassInterface {
 	return newFakeDeviceClasses(c)
+}
+
+func (c *FakeResourceV1beta2) DeviceTaintRules() v1beta2.DeviceTaintRuleInterface {
+	return newFakeDeviceTaintRules(c)
 }
 
 func (c *FakeResourceV1beta2) ResourceClaims(namespace string) v1beta2.ResourceClaimInterface {

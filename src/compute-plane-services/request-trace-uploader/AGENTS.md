@@ -26,10 +26,14 @@ backend and deletes each source only after the backend confirmed it. See
 ## Build and test
 
 ```bash
-go build ./... && go vet ./... && go test ./...
+go build ./... && go vet ./... && go test -race ./...
+RTU_TEST_LANE_CONCURRENCY=2 go test -race ./service
 bazel test //src/compute-plane-services/request-trace-uploader/...
 bazel build //src/compute-plane-services/request-trace-uploader/cmd:image
 ```
+
+The two-lane service run overrides shared fixtures. Explicit concurrency
+contract cases and backends without the capability retain their own setting.
 
 Run `bazel run //:gazelle -- src/compute-plane-services/request-trace-uploader`
 after changing Go imports or Bazel metadata.

@@ -36,6 +36,7 @@ use nvcf_invocation_service::settings::AppConfig;
 use problem_details::ProblemDetails;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::{Service, ServiceExt};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn test_passthrough() -> anyhow::Result<()> {
@@ -180,6 +181,66 @@ async fn test_virtual_host() -> anyhow::Result<()> {
     assert_eq!(parsed_request.method, Method::POST.as_str());
     assert_eq!(parsed_request.path, "/");
     assert_eq!(parsed_request.body, Some("a body".to_string()));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_forwarded_host_headers_do_not_select_function() -> anyhow::Result<()> {
+    let (_localstack, _nats, _mock_nvcf_api, config) = fixtures().await;
+    let mut app = app(config.clone(), None).await?;
+    let app = ServiceExt::<http::Request<Body>>::ready(&mut app).await?;
+
+    let _worker = Worker::new(
+        config.nats_properties.clone(),
+        WorkerProperties {
+            function_id: FUNCTION_ID,
+            function_version_id: VERSION_ID_1,
+            instance_id: INSTANCE_ID.into(),
+        },
+        Box::new(ReturnRequestHandler {}),
+        PublishMode::Attach(app.clone()),
+    )
+    .await?
+    .into_background_task();
+
+    let host = format!("{VERSION_ID_1}.{FUNCTION_ID}.example.nvidia.com");
+    let spoofed_host = format!("{}.example.nvidia.com", Uuid::new_v4());
+    for (name, value) in [
+        ("x-forwarded-host", spoofed_host.clone()),
+        ("forwarded", format!("host={spoofed_host};proto=https")),
+        ("forwarded", format!("host=\"{spoofed_host}\"")),
+    ] {
+        for (uri, host_header) in [
+            ("/".to_string(), Some(&host)),
+            (format!("https://{host}/"), None),
+            (format!("https://{host}/"), Some(&spoofed_host)),
+        ] {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(&uri);
+            if let Some(host_header) = host_header {
+                builder = builder.header(header::HOST, host_header);
+            }
+            let request = builder
+                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
+                .header(name, &value)
+                .body(Body::from("a body"))?;
+            let response = app.call(request).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{name}: {value}, uri: {uri}, host: {host_header:?}"
+            );
+            assert_eq!(
+                response.headers().get("nvcf-status"),
+                Some(&HeaderValue::from_static("fulfilled"))
+            );
+            let response_body = response.into_body().collect().await?.to_bytes();
+            let parsed_request: JsonHttpRequest = serde_json::from_slice(&response_body)?;
+            assert_eq!(parsed_request.body, Some("a body".to_string()));
+        }
+    }
 
     Ok(())
 }

@@ -32,6 +32,7 @@ import static org.mockito.Mockito.when;
 import com.nvidia.nvcf.IntegrationTestConfiguration;
 import com.nvidia.nvcf.NvcfTestApp;
 import com.nvidia.nvcf.configuration.scheduler.FunctionDeploymentsTaskProperties;
+import com.nvidia.nvcf.persistence.function.FunctionsDeploymentRepository;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionStatus;
@@ -105,6 +106,9 @@ class FunctionDeploymentsTaskTest {
     @Mock
     private Tracer tracer;
 
+    @Autowired
+    private FunctionsDeploymentRepository deploymentRepository;
+
     @Mock
     private Span span;
 
@@ -132,7 +136,8 @@ class FunctionDeploymentsTaskTest {
                 functionDeploymentReconciliationService,
                 functionDeploymentLookupService,
                 tracer,
-                functionDeploymentService);
+                functionDeploymentService,
+                deploymentRepository);
     }
 
     @AfterEach

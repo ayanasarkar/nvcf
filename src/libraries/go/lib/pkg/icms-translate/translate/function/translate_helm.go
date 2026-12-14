@@ -408,6 +408,16 @@ func translateHelmChart(t CreationQueueMessage, tcfg TranslateConfig) (objs []me
 		}
 	}
 
+	if isLLM {
+		// NVCA removes the chart only after this pod is gone, so the chart
+		// serves while Pylon drains. The grace period must outlast the drain.
+		shutdown := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration)
+		if grace := shutdown.minGraceSeconds(); grace > *utilsPod.Spec.TerminationGracePeriodSeconds {
+			*utilsPod.Spec.TerminationGracePeriodSeconds = grace
+		}
+		shutdown.holdTelemetrySidecars(utilsPod)
+	}
+
 	objs = append(objs, utilsPod)
 
 	for _, obj := range objs {

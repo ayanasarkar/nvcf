@@ -33,6 +33,10 @@ CLUSTER="${1:?usage: $0 <cluster-name>}"
 ZONE="${ZONE:-asia-southeast1-c}"
 PROJECT="${PROJECT:-YOUR_GPU_PROJECT}"
 KUBECONFIG_PATH="${HOME}/${CLUSTER}.kubeconfig"
+# agent.dataRoot: the node directory for nvsnap data; required by the chart,
+# never on the container runtime's image filesystem (docs/operate/INSTALL.md,
+# Node data paths).
+DATA_ROOT="${NVSNAP_DATA_ROOT:?set NVSNAP_DATA_ROOT (agent.dataRoot), e.g. /var/lib/kubelet/nvsnap, after checking the node disks}"
 
 # Version-pinning has moved into the NvSnap Helm chart's Chart.yaml +
 # values.yaml (subchart dependencies for cert-manager + gpu-operator,
@@ -101,6 +105,7 @@ echo "=== [6/8] helm install nvsnap (cert-manager + gpu-operator + nvsnap, singl
 # short for first-time driver install.
 helm upgrade --install nvsnap "${CHART_DIR}" \
   --namespace nvsnap-system --create-namespace \
+  --set agent.dataRoot="${DATA_ROOT}" \
   --wait --timeout 20m
 
 echo "=== [7/8] Waiting for GPU Operator driver installation on H100 nodes ==="

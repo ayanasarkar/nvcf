@@ -244,7 +244,7 @@ func TestHoldForCapture(t *testing.T) {
 	plain := stsRank("plain", "0", "1", "rs-2", true)
 	createPods(t, kc, h, &plain)
 	log := c.a.log.WithField("t", "t")
-	if serves, err := c.holdForCapture(ctx, []*corev1.Pod{h, &plain}, log); serves != "" || err != nil {
+	if serves, _, err := c.holdForCapture(ctx, []*corev1.Pod{h, &plain}, log); serves != "" || err != nil {
 		t.Fatalf("holdForCapture: serves %q err %v", serves, err)
 	}
 	got, _ := kc.CoreV1().Pods("fn").Get(ctx, "h", metav1.GetOptions{})
@@ -266,7 +266,7 @@ func TestHoldForCapture(t *testing.T) {
 	createPods(t, kc, r)
 	cur, _ := kc.CoreV1().Pods("fn").Get(ctx, "r", metav1.GetOptions{})
 	c.releaseCaptureHold(ctx, cur, "HoldExpired", "test")
-	if serves, _ := c.holdForCapture(ctx, []*corev1.Pod{r}, log); serves != "r" {
+	if serves, _, _ := c.holdForCapture(ctx, []*corev1.Pod{r}, log); serves != "r" {
 		t.Errorf("a released member did not stop the capture: serves %q", serves)
 	}
 	if !settled(t, kc, r) {
@@ -391,7 +391,7 @@ func TestUnholdForCapture(t *testing.T) {
 	h := held(stsRank("h", "0", "1", "rs-1", false), time.Now())
 	createPods(t, kc, h)
 	log := c.a.log.WithField("t", "t")
-	if serves, err := c.holdForCapture(ctx, []*corev1.Pod{h}, log); serves != "" || err != nil {
+	if serves, _, err := c.holdForCapture(ctx, []*corev1.Pod{h}, log); serves != "" || err != nil {
 		t.Fatal(serves, err)
 	}
 	c.unholdForCapture(ctx, []*corev1.Pod{h}, log)

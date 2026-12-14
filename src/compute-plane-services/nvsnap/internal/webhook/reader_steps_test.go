@@ -161,7 +161,7 @@ func TestCacheEnvFor_OneRuleForBothBranches(t *testing.T) {
 	for _, e := range m.cacheEnvFor("/config/models/.nvsnap/cache/abc", "") {
 		rebased[e.Name] = e.Value
 	}
-	if rebased["TORCHINDUCTOR_CACHE_DIR"] != "/config/models/.nvsnap/cache/abc/torchinductor" || rebased["HOME"] != "/config/models/.nvsnap/cache/abc" {
+	if rebased["TORCHINDUCTOR_CACHE_DIR"] != "/config/models/.nvsnap/cache/abc/torchinductor" || rebased["HOME"] != "" {
 		t.Errorf("cache paths follow the cache root: %v", rebased)
 	}
 	if _, has := rebased["HF_HOME"]; has {

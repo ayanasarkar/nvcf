@@ -48,8 +48,9 @@ import (
 // Expected requests explicitly account for gateway-owned rewrites:
 //   - All endpoints strip the function prefix from model.
 //   - Chat and Responses force upstream stream=true, even for unary clients.
-//   - Chat removes debug. For unary clients only, it sets
-//     stream_options.include_usage=true, retaining other option members.
+//   - Chat removes debug and sets stream_options.include_usage=true,
+//     retaining other option members. Its SSE to a client that did not set
+//     include_usage=true has no usage, and no chunk that held only usage.
 //   - Messages strips extra_headers.
 //
 // upstream_input_tokens and upstream_affinity_key are optional. When present,

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { FormField, ProgressBar, Text } from "@nvidia/foundations-react-core";
+import { FormField, Meter } from "@nvidia/foundations-react-core";
 import type { GpuCapacity } from "~/generated/model/gpuCapacity";
 
 type GpuUtilizationProps = {
@@ -28,24 +28,17 @@ export function GpuUtilization({ name, usage }: GpuUtilizationProps) {
 	const available = usage.available ?? 0;
 	const used = capacity - available;
 	const pct = capacity > 0 ? Math.round((used / capacity) * 100) : 0;
-	const id = `gpu-util-${name}`;
 
 	return (
 		<FormField
-			attributes={{ Label: { className: "w-full" } }}
-			id={id}
 			slotHelp={`${used}/${capacity} GPUs`}
-			slotLabel={
-				<div className="flex items-center justify-between">
-					<span>{name}</span>
-					<Text kind="label/regular/sm">{pct}%</Text>
-				</div>
-			}
+			slotLabel={name}
+			slotLabelEnd={<span className="ml-auto">{pct}%</span>}
 		>
-			<ProgressBar
-				aria-label={name}
-				className="[&>div]:bg-blue-300"
-				value={pct}
+			<Meter
+				max={capacity}
+				style={{ "--nv-meter-color": "var(--color-chart-data-categorical-2)" }}
+				value={used}
 			/>
 		</FormField>
 	);

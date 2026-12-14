@@ -1167,7 +1167,7 @@ func TestStargateProviderNewOutboundRequestOmitsFieldsTheClientDidNotSend(t *tes
 			name:       "streaming chat",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 			stream:     true,
-			wantFields: []string{"messages", "model", "stream"},
+			wantFields: []string{"messages", "model", "stream", "stream_options"},
 		},
 		{
 			name:       "explicit reasoning fields",
@@ -1533,6 +1533,59 @@ func TestStargateProxyCredentialsStopBeforeWorkerOnEveryRoute(t *testing.T) {
 	}
 }
 
+func TestStargateProxyRemovesCallerControlHeadersOnEveryRoute(t *testing.T) {
+	removed := []string{
+		"X-Max-Wait-Ms", "X-Request-Slo-Ms", "X-Stargate-Max-Wait-Ms", "X-Stargate-Future-Control",
+	}
+	// The last path stands for any route added later: the rule has no route list.
+	for _, path := range []string{
+		"/v1/responses", "/v1/embeddings", "/v1/messages", "/v1/decisions", "/v1/systemone", "/v1/future-route",
+	} {
+		for _, tc := range []struct {
+			name         string
+			gatewayKey   string
+			wantAffinity []string
+		}{
+			{"no gateway affinity key", "", nil},
+			{"gateway affinity key", "gateway-key", []string{"gateway-key"}},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
+				require.NoError(t, err)
+				var got http.Header
+				p.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					got = r.Header.Clone()
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+				})}
+				header := http.Header{"X-Cache-Affinity-Key": {"caller-key"}, "X-Input-Tokens": {"not-a-number"},
+					"X-Token-Estimate": {"not-a-number"}, "X-Vendor": {"kept"}}
+				for _, name := range removed {
+					header.Set(name, "not-a-number")
+				}
+				// A key set directly in the map skips canonical form.
+				header["x-stargate-raw-key"] = []string{"not-a-number"}
+				header["x-max-wait-ms"] = []string{"not-a-number"}
+				resp, err := p.Proxy(context.Background(),
+					&requestctx.RequestContext{RoutingKey: "fn-route", CacheAffinityKey: tc.gatewayKey},
+					&ProxyRequest{Method: "POST", Path: path, Header: header,
+						Body: io.NopCloser(strings.NewReader(`{}`)), InputTokens: 7, TokenEstimate: 11})
+				require.NoError(t, err)
+				defer resp.Body.Close()
+
+				for _, name := range removed {
+					require.Empty(t, got.Values(name), name)
+				}
+				require.NotContains(t, got, "x-stargate-raw-key")
+				require.NotContains(t, got, "x-max-wait-ms")
+				require.Equal(t, tc.wantAffinity, got.Values(headerCacheAffinityKey))
+				require.Equal(t, []string{"7"}, got.Values(headerInputTokens))
+				require.Equal(t, []string{"11"}, got.Values(headerTokenEstimate))
+				require.Equal(t, "kept", got.Get("X-Vendor"))
+			})
+		}
+	}
+}
+
 func TestStargateDecisionRouteControlHeaders(t *testing.T) {
 	for _, path := range []string{"/v1/decisions", "/v1/systemone"} {
 		for _, tc := range []struct {
@@ -1578,7 +1631,7 @@ func TestStargateDecisionRouteControlHeaders(t *testing.T) {
 	}
 }
 
-func TestStargateNonDecisionRouteKeepsZeroEstimateUnset(t *testing.T) {
+func TestStargateNonDecisionRouteSendsZeroEstimate(t *testing.T) {
 	p, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
 	require.NoError(t, err)
 	var got http.Header
@@ -1587,10 +1640,15 @@ func TestStargateNonDecisionRouteKeepsZeroEstimateUnset(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
 	})}
 	resp, err := p.Proxy(context.Background(), &requestctx.RequestContext{RoutingKey: "fn"},
-		&ProxyRequest{Method: "POST", Path: "/v1/embeddings", Header: http.Header{"Accept-Encoding": {"gzip"}}, Body: io.NopCloser(strings.NewReader(`{}`))})
+		&ProxyRequest{Method: "POST", Path: "/v1/embeddings", Header: http.Header{
+			"Accept-Encoding": {"gzip"}, "X-Input-Tokens": {"7"},
+		}, Body: io.NopCloser(strings.NewReader(`{}`))})
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	require.Empty(t, got.Values(headerInputTokens))
+	// Stargate requires X-Input-Tokens and accepts 0, so the gateway's own
+	// zero estimate replaces the caller's value.
+	require.Equal(t, []string{"0"}, got.Values(headerInputTokens))
+	require.Equal(t, []string{"0"}, got.Values(headerTokenEstimate))
 	require.Equal(t, "gzip", got.Get("Accept-Encoding"))
 }
 

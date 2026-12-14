@@ -3,6 +3,7 @@
 # tests, read by its TestAlertRulesAreTestedAndDocumented.
 exports_files(
     [
+        "helm/nvsnap/files/prometheus-rules-health.yaml",
         "helm/nvsnap/files/prometheus-rules.test.yaml",
         "helm/nvsnap/files/prometheus-rules.yaml",
         "helm/nvsnap/templates/agent-rbac.yaml",

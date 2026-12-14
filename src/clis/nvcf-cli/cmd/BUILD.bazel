@@ -114,6 +114,7 @@ go_test(
         "cluster_agent_validate_test.go",
         "cluster_dump_test.go",
         "cluster_list_registered_test.go",
+        "cluster_list_test.go",
         "cluster_registration_test.go",
         "coverage_completion_test.go",
         "coverage_remaining_test.go",

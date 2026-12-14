@@ -20,10 +20,25 @@
 /* component specific styling */
 @import "../vendor/kui-foundations/components.css";
 @import "@nvidia/foundations-tailwind-plugin";
+@import "@xyflow/react/base.css";
 @source "../node_modules/@nvidia/foundations-react-core";
 
 #style-root {
   @tailwind utilities;
+}
+
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-edge-stroke: var(--border-color-base);
+  --xy-edge-stroke-width: var(--border-width-2);
+}
+
+.react-flow__handle {
+  visibility: hidden;
+}
+
+.react-flow__attribution {
+  display: none;
 }
 
 * {

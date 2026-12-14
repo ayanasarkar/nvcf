@@ -83,7 +83,7 @@ function ClusterDetails() {
 			<ClusterHealthBanner status={cluster.status} />
 			<div className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-x-8 lg:items-start">
 				<div className="flex flex-col gap-6">
-					<Panel elevation="high" slotHeading="Overview">
+					<Panel slotHeading="Overview">
 						<DetailList
 							items={[
 								{
@@ -104,7 +104,7 @@ function ClusterDetails() {
 									label: "GPU Utilization",
 									value:
 										gpuUsage.length > 0 ? (
-											<div className="flex flex-col gap-6">
+											<div className="flex w-full flex-col gap-6">
 												{gpuUsage.map(([name, usage]) => (
 													<GpuUtilization
 														key={name}
@@ -130,7 +130,7 @@ function ClusterDetails() {
 					)}
 				</div>
 
-				<Panel elevation="high" slotHeading="Configuration">
+				<Panel slotHeading="Configuration">
 					<DetailList
 						items={[
 							{

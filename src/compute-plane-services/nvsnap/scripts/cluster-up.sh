@@ -267,7 +267,7 @@ print_info() {
     echo "  1. Build NVSNAP:     make build"
     echo "  2. Build images:    make docker-build"
     echo "  3. Load images:     kind load docker-image ghcr.io/nvsnap/nvsnap-controller:dev --name $CLUSTER_NAME"
-    echo "  4. Deploy:          helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system --create-namespace"
+    echo "  4. Deploy:          helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system --create-namespace --set agent.dataRoot=/var/lib/kubelet/nvsnap"
     echo ""
 }
 

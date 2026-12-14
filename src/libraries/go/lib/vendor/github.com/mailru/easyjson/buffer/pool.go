@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Package buffer implements a buffer for serialization, consisting of a chain of []byte-s to
 // reduce copying and to allow reuse of individual chunks.
 package buffer

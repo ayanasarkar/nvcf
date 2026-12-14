@@ -50,12 +50,26 @@ func spoolWith(t *testing.T, segments ...[]string) (*uploadertest.Spool, []strin
 	return spool, closed
 }
 
-func newUploader(t *testing.T, spool *uploadertest.Spool, client backend.Client, opts service.Options, env map[string]string) *service.Uploader {
+func newUploader(t *testing.T, spool *uploadertest.Spool, client backend.Client, opts service.Options, env map[string]string, tune ...func(*config.Config)) *service.Uploader {
 	t.Helper()
 	if opts.Faults == nil {
 		opts.Faults = fastFaults()
 	}
-	uploader, err := service.NewUploader(loadEnv(t, spoolEnv(t, spool.Dir, env)), client, opts)
+	values := spoolEnv(t, spool.Dir, env)
+	// The suite can exercise shared fixtures with two lanes while explicit
+	// concurrency contract cases retain their chosen setting.
+	if _, explicit := values[config.EnvLaneConcurrency]; !explicit {
+		if value := os.Getenv("RTU_TEST_LANE_CONCURRENCY"); value != "" {
+			values[config.EnvLaneConcurrency] = value
+		}
+	}
+	cfg := loadEnv(t, values)
+	// Tests may shorten runtime intervals below the environment's operator
+	// minimums; assertions about configuration still use LoadStrict.
+	for _, apply := range tune {
+		apply(&cfg)
+	}
+	uploader, err := service.NewUploader(cfg, client, opts)
 	if err != nil {
 		t.Fatalf("NewUploader() error = %v", err)
 	}
@@ -97,9 +111,10 @@ func TestPipelineBatchesExportsAndCleansUpThroughTheJournal(t *testing.T) {
 	)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	metrics, err := telemetry.NewMemory("fake")
@@ -205,7 +220,7 @@ func TestUnknownJobStatusIsCountedAndPolledAgain(t *testing.T) {
 func TestANonExportingBackendNeverDeletesASource(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
+	fake.SetCapabilities(backend.Capabilities{ConcurrentDestinations: true, AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
 	uploader := newUploader(t, spool, fake, service.Options{}, nil)
 	for range 2 {
 		if err := uploader.Pass(context.Background()); err != nil {
@@ -397,6 +412,7 @@ func TestRunPollsOnTheStatusIntervalNotOnEveryScan(t *testing.T) {
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
 		config.EnvScanInterval:   "1s",
 		config.EnvStatusInterval: "1h",
+		config.EnvDrainTimeout:   "250ms",
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -676,8 +692,9 @@ func TestRecordsUploadedSumsConfirmedMembers(t *testing.T) {
 	spool, _ := spoolWith(t, first, second)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true, MaxBatchFiles: 16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true, MaxBatchFiles: 16,
 	})
 	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
 		{Status: backend.StatusPending}, {Status: backend.StatusSucceeded},

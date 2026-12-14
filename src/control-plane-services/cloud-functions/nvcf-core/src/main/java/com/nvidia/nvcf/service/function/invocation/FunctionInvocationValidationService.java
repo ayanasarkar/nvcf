@@ -139,6 +139,19 @@ public class FunctionInvocationValidationService {
         return contexts;
     }
 
+    // Unlike lookupAndValidateAccess, a public version does not hide the caller's other versions.
+    public List<FunctionEntity> lookupInvocableVersions(
+            String ncaId,
+            UUID functionId,
+            Authentication authentication) {
+        return Stream.of(getPublicFunctions(ncaId, authentication, functionId, null),
+                         getPrivateFunctions(ncaId, authentication, functionId, null),
+                         getAuthorizedFunctions(ncaId, authentication, functionId, null))
+                .flatMap(List::stream)
+                .filter(distinct(FunctionEntity::getFunctionVersionId))
+                .toList();
+    }
+
     private List<FunctionEntity> getPublicFunctions(
             String ncaId,
             Authentication authentication,

@@ -47,7 +47,7 @@ export function InstanceTypesPanel(props: InstanceTypesPanelProps) {
 	return (
 		<AsyncBoundary
 			errorFallback={({ resetErrorBoundary }) => (
-				<Panel elevation="high" slotHeading="Instance Types">
+				<Panel slotHeading="Instance Types">
 					<StatusMessage
 						slotFooter={
 							<Button kind="secondary" onClick={resetErrorBoundary}>
@@ -83,7 +83,7 @@ function InstanceTypesPanelContent({
 
 	if (specs.length === 0) {
 		return (
-			<Panel elevation="high" slotHeading="Instance Types">
+			<Panel slotHeading="Instance Types">
 				<StatusMessage
 					slotHeading="No Instance Type Yet"
 					slotMedia={<Lightbulb size={32} />}
@@ -109,6 +109,7 @@ function InstanceTypesPanelContent({
 			slotContent: (
 				<Tabs
 					className="w-full"
+					contentPadding="none"
 					defaultValue={gpuSpecs[0].instanceType}
 					items={instanceItems}
 					kind="secondary"
@@ -118,9 +119,11 @@ function InstanceTypesPanelContent({
 	});
 
 	return (
-		<Panel elevation="high" slotHeading="Instance Types">
+		<Panel slotHeading="Instance Types">
 			<Tabs
+				attributes={{ TabsList: { className: "mb-4" } }}
 				className="w-full overflow-hidden"
+				contentPadding="none"
 				defaultValue={gpuNames[0]}
 				items={gpuItems}
 			/>
@@ -130,7 +133,7 @@ function InstanceTypesPanelContent({
 
 function InstanceTypesPanelSkeleton() {
 	return (
-		<Panel elevation="high" slotHeading="Instance Types">
+		<Panel slotHeading="Instance Types">
 			<div className="flex flex-col gap-4">
 				{/* GPU tabs (primary) */}
 				<div className="flex gap-2">

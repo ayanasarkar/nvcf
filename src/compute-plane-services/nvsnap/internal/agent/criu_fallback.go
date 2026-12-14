@@ -21,10 +21,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -68,6 +72,11 @@ const (
 	cachedirRecordPrefix = "nvsnap-cachedir-"
 	cachedirCapturing    = "capturing"
 	cachedirComplete     = "complete"
+	// cachedirFormat marks a capture, and its record rank (format.<n>), as
+	// holding only the compile caches (cachedirAllowed). A capture or rank
+	// without it was written when the cachedir was the pod's HOME and may
+	// hold its credentials: it is never served.
+	cachedirFormat = "compile-caches"
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
 	cachedirCaptureStale = 30 * time.Minute
@@ -91,20 +100,97 @@ var (
 func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
 
 // criuFallbackReason is the reason a configuration falls back, from its
-// group record, for an agent of node bundle version bundle; "" when it
-// does not. A capture or restore that failed, or a workload that does not
-// start under the library, falls back once CRIU will not try it again
-// under this bundle: a new bundle gets one more try.
-func criuFallbackReason(d map[string]string, now time.Time, bundle string) string {
+// group record, for an agent of node bundle version bundle and a pod of
+// the namespace of UID nsUID; "" when it does not. A capture or restore
+// that failed, or a workload that does not start under the library, falls
+// back once CRIU will not try it again under this bundle: a new bundle
+// gets one more try.
+//
+// A preflight refusal froze nothing, and what it found may be of one
+// deployment only (a companion admitted before a webhook fix): it falls
+// back only in the namespaces it refused under this bundle (refusedIn).
+// A pod of any other namespace, a later deployment of the configuration
+// or its namespace recreated under the same name, is admitted for CRIU,
+// and its instance's capture runs the preflight again. An unknown nsUID
+// ("", the namespace could not be read) is not another namespace.
+func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string) string {
 	switch d["state"] {
 	case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
+	case criuGroupStateCapturing:
+		if bundle != "" && claimAbandonedAtLimit(d, now) {
+			return criuGroupStateFailed
+		}
+		return ""
 	default:
 		return ""
 	}
 	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
+	if isRefusal(d) && nsUID != "" && !refusedIn(d, nsUID, bundle) {
+		return ""
+	}
 	return d["state"]
+}
+
+// claimAbandonedAtLimit reports a capture's claim (state capturing) past
+// its capture's time with no attempt left. No agent takes it over
+// (criuGroupRecaptures takes over a stale claim only while attempts
+// remain), and its capture may have failed where nothing wrote the
+// failure (its pods deleted, its agent restarted): the claim expires as a
+// failed capture, so the configuration falls back rather than start cold
+// for good (invariant 7).
+func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
+	n, _ := strconv.Atoi(d["captures"])
+	if n < criuGroupMaxCaptures {
+		return false
+	}
+	started, err := time.Parse(time.RFC3339, d["startedAt"])
+	return err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute
+}
+
+// refusalKeyPrefix keys, on a record of a preflight refusal, each
+// namespace the preflight refused: refused.<namespace UID> = the agent
+// bundle it was refused under, "/", and the token of the agent's write
+// (recordRefusal: how it knows a write whose reply was lost for its own). A refusal is of a namespace (by UID, so a
+// namespace recreated under its old name is a new one) and a bundle: once
+// recorded, a namespace is not preflighted again under that bundle, and
+// one namespace's refusal does not displace another's.
+const refusalKeyPrefix = "refused."
+
+// isRefusal reports a record of a preflight refusal (recordRefusal: state
+// failed, a reason with preflightRefusalPrefix), as opposed to a capture
+// that failed.
+func isRefusal(d map[string]string) bool {
+	return d["state"] == criuGroupStateFailed && strings.HasPrefix(d["reason"], preflightRefusalPrefix)
+}
+
+// refusedIn reports whether refusal record d refuses the namespace of UID
+// nsUID under agent bundle bundle. A record written before refusals were
+// keyed by namespace UID refuses none: each namespace is preflighted
+// again, once.
+func refusedIn(d map[string]string, nsUID, bundle string) bool {
+	return nsUID != "" && bundle != "" && refusalBundle(d[refusalKeyPrefix+nsUID]) == bundle
+}
+
+// refusalBundle is the bundle of a refused.<UID> value: before its token.
+func refusalBundle(v string) string {
+	b, _, _ := strings.Cut(v, "/")
+	return b
+}
+
+// namespaceUID is the UID of namespace ns, read from the API server and
+// never cached: a namespace recreated under the same name is another
+// namespace, with its own preflight.
+func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
+	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if n.UID == "" {
+		return "", fmt.Errorf("namespace %s has no UID", ns)
+	}
+	return string(n.UID), nil
 }
 
 // criuFallbackFor is the webhook's view: why the configuration uri falls
@@ -139,7 +225,15 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			return webhook.CRIUFallback{}, false
 		}
 		a.nameRecordLater(key, ns)
-		reason = criuFallbackReason(data, time.Now(), a.currentBundle())
+		nsUID := ""
+		if isRefusal(data) {
+			// Unread, the namespace is not taken for another: it falls
+			// back, and the cachedir always serves.
+			if nsUID, err = a.namespaceUID(ctx, ns); err != nil {
+				a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the namespace's UID for the record's refusal")
+			}
+		}
+		reason = criuFallbackReason(data, time.Now(), a.currentBundle(), nsUID)
 		if reason != "" && otherConfiguration(data, ordinal, processConfig, time.Now()) {
 			a.log.WithFields(logrus.Fields{"criuGroup": key, "state": data["state"]}).
 				Info("CRIU fallback: the record is of another process configuration; the pod's instance captures again")
@@ -158,7 +252,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	}
 	fb := webhook.CRIUFallback{Reason: reason}
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err == nil && rec.Data["rank."+strconv.Itoa(ordinal)] == cachedirComplete {
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
 		fb.Capture = webhook.FallbackCaptureID(key, ordinal)
 	}
 	return fb, true
@@ -629,16 +723,29 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 	return cleared, err
 }
 
+// cachedirAllows reports whether rel (slash-separated, under the
+// cachedir) is in a compile cache (webhook.CachedirCompileDirs, the only
+// subtrees a capture holds) or, for a directory, on the way to one.
+func cachedirAllows(rel string, dir bool) bool {
+	for _, a := range webhook.CachedirCompileDirs {
+		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
+			return true
+		}
+	}
+	return false
+}
+
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
 // and the symbolic links, which a fetch from another node does not carry.
 type cachedirManifest struct {
-	Files []cachedirFile    `json:"files"`
-	Dirs  []string          `json:"dirs,omitempty"`
-	Links map[string]string `json:"links,omitempty"`
-	Bytes int64             `json:"bytes"`
-	Node  string            `json:"node,omitempty"`
-	At    time.Time         `json:"capturedAt"`
+	Format string            `json:"format,omitempty"`
+	Files  []cachedirFile    `json:"files"`
+	Dirs   []string          `json:"dirs,omitempty"`
+	Links  map[string]string `json:"links,omitempty"`
+	Bytes  int64             `json:"bytes"`
+	Node   string            `json:"node,omitempty"`
+	At     time.Time         `json:"capturedAt"`
 }
 
 type cachedirFile struct {
@@ -656,6 +763,7 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	claim := func(d map[string]string) {
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
+		delete(d, "format."+n)
 	}
 	d := map[string]string{}
 	claim(d)
@@ -678,7 +786,9 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	}
 	switch rec.Data["rank."+n] {
 	case cachedirComplete:
-		return false, nil
+		if rec.Data["format."+n] == cachedirFormat {
+			return false, nil
+		} // else captured when the cachedir was HOME: captured again
 	case cachedirCapturing:
 		started, err := time.Parse(time.RFC3339, rec.Data["startedAt."+n])
 		if err == nil && now.Sub(started) < cachedirCaptureStale {
@@ -711,6 +821,7 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 		}
 		if ok {
 			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
+			rec.Data["format."+n] = cachedirFormat
 		} else {
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
@@ -769,7 +880,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key, "rank": ordinal})
 	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err == nil && rec.Data["rank."+strconv.Itoa(ordinal)] == cachedirComplete {
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
 		return false, nil // another pod of the rank was captured
 	}
 	src, err := cachedirSource(pod)
@@ -794,13 +905,26 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
+	if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
+		return true, derr
+	} else if len(denied) > 0 {
+		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
+		return false, nil
+	}
 	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
 	if err != nil || !ok {
 		return false, err
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id)
+	man, err := c.a.writeCachedirCapture(src, id, func() error {
+		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
+			return derr
+		} else if len(denied) > 0 {
+			return fmt.Errorf("a process of the pod now points %v into the cachedir; nothing is captured", denialNames(denied))
+		}
+		return nil
+	})
 	if err == nil {
 		err = c.a.markCachedirReady(id)
 	}
@@ -809,7 +933,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
 			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
 		}
-		return false, err
+		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -829,8 +953,8 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	return false, nil
 }
 
-// treeSignature summarizes a tree for the settle check: its entries, bytes
-// and latest modification.
+// treeSignature summarizes a tree for the settle check: its entries,
+// bytes and latest modification or status change.
 func treeSignature(root string) (string, error) {
 	var files, bytes, latest int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
@@ -848,6 +972,9 @@ func treeSignature(root string) (string, error) {
 		if t := info.ModTime().UnixNano(); t > latest {
 			latest = t
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ctim.Nano() > latest {
+			latest = st.Ctim.Nano()
+		}
 		return nil
 	})
 	return fmt.Sprintf("%d/%d/%d", files, bytes, latest), err
@@ -860,7 +987,25 @@ func treeSignature(root string) (string, error) {
 // path resolves outside it. Its symbolic links are recorded in the
 // manifest only, never made in the checkpoint directory, which the peers
 // serve; the seed makes them in the pod's own cachedir.
-func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
+//
+// What it holds is decided by identity, not by name: no file with more
+// than one link (it may be a credential anywhere in the volume). safe is
+// asked again once the copy is done; an error from it, or a tree that
+// changed while it was copied, keeps nothing; nil asks nothing more.
+func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+	man, err := a.copyCachedirCapture(src, id, safe)
+	if err != nil {
+		// Nothing of a refused or failed capture stays on the node.
+		dir := filepath.Join(a.config.CheckpointDir, id)
+		_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
+		_ = os.Remove(filepath.Join(dir, "."+cachedirManifestFile+".tmp"))
+	}
+	return man, err
+}
+
+// copyCachedirCapture is writeCachedirCapture but for the removal of what
+// it copied when it fails.
+func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -872,8 +1017,21 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
-	man := cachedirManifest{Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
-	err = fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
+	// The tree must not change from here until the copy is done: what
+	// was judged safe before it is what is copied.
+	before, err := treeState(src)
+	if err != nil {
+		return cachedirManifest{}, err
+	}
+	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	beforeCachedirWalk()
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
+			if dir {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -903,7 +1061,7 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 				return err
 			}
 			if n < 0 {
-				return nil // no longer a regular file
+				return nil // refused, or no longer a regular file
 			}
 			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n})
 			man.Bytes += n
@@ -916,6 +1074,14 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 	if err != nil {
 		return cachedirManifest{}, err
 	}
+	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
+		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
+	}
+	if safe != nil {
+		if serr := safe(); serr != nil {
+			return cachedirManifest{}, serr
+		}
+	}
 	b, err := json.Marshal(man)
 	if err != nil {
 		return cachedirManifest{}, err
@@ -927,17 +1093,240 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
 }
 
+// entryState is what treeState records of one entry: any change to it
+// (replaced, retargeted, written, renamed over) changes the record.
+type entryState struct {
+	id           inode
+	mode         fs.FileMode
+	size         int64
+	mtime, ctime int64
+	target       string
+}
+
+// treeState records every entry of the tree at root by path, for the
+// capture's check that the tree did not change while it was taken.
+func treeState(root string) (map[string]entryState, error) {
+	out := map[string]entryState{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		e := entryState{id: inodeOf(info), mode: info.Mode(), size: info.Size(), mtime: info.ModTime().UnixNano()}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			e.ctime = st.Ctim.Nano()
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			if e.target, err = os.Readlink(p); err != nil {
+				return err
+			}
+		}
+		out[p] = e
+		return nil
+	})
+	return out, err
+}
+
+// errCachedirChanged is a cachedir that changed while it was captured:
+// nothing is captured, and a later event tries again.
+var errCachedirChanged = errors.New("the cachedir changed while it was captured")
+
+// beforeCachedirWalk runs between the resolution of the denied paths and
+// the walk; a test hook.
+var beforeCachedirWalk = func() {}
+
+// cachedirProcRoot lists the node's processes; "" is the host's /proc
+// (/host/proc when the agent mounts it there). A variable for tests.
+var cachedirProcRoot = ""
+
+func procRootForCachedir() string {
+	if cachedirProcRoot != "" {
+		return cachedirProcRoot
+	}
+	if _, err := os.Stat("/host/proc"); err == nil {
+		return "/host/proc"
+	}
+	return "/proc"
+}
+
+// cachedirDenials judges the pod's cachedir env (webhook.CachedirJudge):
+// as the spec sets it, and as each process of the pod that has the
+// cachedir mounted runs with it, already expanded (Secret, ConfigMap and
+// pod-field values included) with its working directory, against the
+// mounts the process really has (its mountinfo: each mount's subtree,
+// subPath and subPathExpr resolved, and what lies over the cachedir).
+// Container IDs are read from the API at each call, so a container
+// restarted since the pod was read is placed by its new ID.
+//
+// What cannot be judged denies: the pod gone or replaced, the cachedir on
+// a medium its mounts cannot be told apart on, a process the agent cannot
+// read, a process of the pod in no container the API names that sees the
+// cachedir (the sandbox does not), and a container mounting the cachedir
+// with a value the spec does not hold (valueFrom, envFrom) and no process
+// seen, an init container that has run included. A pod the API cannot be
+// asked about now is errCachedirRetry: neither judged nor denied.
+func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
+	out := webhook.CachedirEnvDenied(pod)
+	unseen := map[string]bool{}
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range cs {
+			c := &cs[i]
+			if len(webhook.CachedirMounts(c)) > 0 {
+				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+			}
+		}
+	}
+	if len(unseen) == 0 {
+		return out, nil
+	}
+	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == webhook.CacheDirVolumeName })
+	if vol < 0 || pod.Spec.Volumes[vol].EmptyDir == nil || pod.Spec.Volumes[vol].EmptyDir.Medium != corev1.StorageMediumDefault {
+		return append(out, webhook.CachedirDenial{Name: "(the cachedir's mounts cannot be told apart)", Path: "."}), nil
+	}
+	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err) || err == nil && live.UID != pod.UID:
+		return append(out, webhook.CachedirDenial{Name: "(the pod is gone or replaced)", Path: "."}), nil
+	case err != nil:
+		return nil, fmt.Errorf("%w: read the pod's containers: %w", errCachedirRetry, err)
+	}
+	ids := map[string]string{} // container id: name
+	sts := slices.Concat(live.Status.InitContainerStatuses, live.Status.ContainerStatuses)
+	for i := range sts {
+		if _, id, ok := strings.Cut(sts[i].ContainerID, "://"); ok && id != "" {
+			ids[id] = sts[i].Name
+		}
+	}
+	base := procRootForCachedir()
+	ents, err := os.ReadDir(base)
+	if err != nil {
+		return append(out, webhook.CachedirDenial{Name: "(processes unreadable)", Path: "."}), nil
+	}
+	uid := string(pod.UID)
+	marks := []string{"pod" + uid, "pod" + strings.ReplaceAll(uid, "-", "_")}
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		dir := filepath.Join(base, e.Name())
+		cg, err := os.ReadFile(filepath.Join(dir, "cgroup")) //nolint:gosec // a /proc entry of the node
+		if err != nil || !strings.Contains(string(cg), marks[0]) && !strings.Contains(string(cg), marks[1]) {
+			continue // another pod's, or gone
+		}
+		name := ""
+		for id, n := range ids {
+			if strings.Contains(string(cg), id) {
+				name = n
+			}
+		}
+		mounts, sees, err := processMounts(dir, uid)
+		switch {
+		case ended(err):
+			continue
+		case err != nil:
+			out = append(out, webhook.CachedirDenial{Name: "(a process of the pod unreadable)", Path: "."})
+			continue
+		case !sees:
+			continue // the sandbox, or a container without the cachedir
+		case name == "":
+			out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
+			continue
+		}
+		environ, eerr := os.ReadFile(filepath.Join(dir, "environ")) //nolint:gosec // a /proc entry of the node
+		cwd, cerr := os.Readlink(filepath.Join(dir, "cwd"))
+		if ended(eerr) || ended(cerr) {
+			continue
+		}
+		if eerr != nil || cerr != nil {
+			out = append(out, webhook.CachedirDenial{Name: "(a process of " + name + " unreadable)", Path: "."})
+			continue
+		}
+		var env []corev1.EnvVar
+		for _, kv := range strings.Split(string(environ), "\x00") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				env = append(env, corev1.EnvVar{Name: k, Value: v})
+			}
+		}
+		unseen[name] = false
+		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
+	}
+	for name, u := range unseen {
+		if u {
+			out = append(out, webhook.CachedirDenial{Name: "(" + name + ": env from references, no process seen)", Path: "."})
+		}
+	}
+	return out, nil
+}
+
+// errCachedirRetry is a judgment that could not be made now (the API did
+// not answer): the capture is not kept, and is tried on a later event.
+var errCachedirRetry = errors.New("cannot judge the cachedir now")
+
+// ended reports an error reading a /proc entry of a process that is gone.
+func ended(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// processMounts returns the mounts of the process at dir (a /proc entry),
+// from its mountinfo, as the container sees them: a mount of the cachedir
+// of the pod with uid (its source the volume's directory or one under it)
+// as the cachedir volume at its subtree, and every other mount as another
+// volume, so the deepest mount holding a path decides where it lands.
+// sees reports a mount of the cachedir.
+func processMounts(dir, uid string) (mounts []corev1.VolumeMount, sees bool, err error) {
+	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
+	if err != nil {
+		return nil, false, err
+	}
+	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
+	for _, e := range parseMountinfo(string(b)) {
+		vm := corev1.VolumeMount{Name: "(other)", MountPath: e.MountPoint}
+		if _, sub, ok := strings.Cut(e.Root+"/", want+"/"); ok {
+			vm.Name, vm.SubPath, sees = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/"), true
+		}
+		mounts = append(mounts, vm)
+	}
+	return mounts, sees, nil
+}
+
+// denialNames are the env names of denied, never their values.
+func denialNames(denied []webhook.CachedirDenial) []string {
+	names := make([]string, 0, len(denied))
+	for _, d := range denied {
+		names = append(names, d.Name)
+	}
+	return names
+}
+
+// inode is a file's identity on the node.
+type inode struct{ dev, ino uint64 }
+
+func inodeOf(fi os.FileInfo) inode {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return inode{}
+	}
+	return inode{uint64(st.Dev), st.Ino} //nolint:unconvert // Dev is not uint64 on every platform
+}
+
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when rel is no longer a regular file.
+// when what was opened is not a regular file of one link.
 func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = in.Close() }()
-	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+	st, err := in.Stat()
+	if err != nil {
 		return -1, err
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
+		return -1, nil
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
@@ -972,28 +1361,73 @@ func readCachedirManifest(dir string) (cachedirManifest, error) {
 	return man, err
 }
 
-// completeCachedirCapture checks capture dir against its manifest, and
+// validCachedirCapture is the one check of a cachedir capture, made by
+// the node that serves it (cachedirServed) and the node that receives it
+// (completeCachedirCapture): its manifest is of the compile caches only
+// (cachedirFormat), names nothing outside them, and its tree holds
+// exactly the regular files it lists, at their sizes, and directories.
+func validCachedirCapture(dir string) (cachedirManifest, error) {
+	man, err := readCachedirManifest(dir)
+	if err != nil {
+		return man, err
+	}
+	if man.Format != cachedirFormat {
+		return man, errors.New("a capture from when the cachedir was HOME, which may hold credentials")
+	}
+	sizes := make(map[string]int64, len(man.Files))
+	for _, f := range man.Files {
+		if !cachedirAllows(f.Path, false) {
+			return man, fmt.Errorf("%s is outside the compile caches", f.Path)
+		}
+		sizes[f.Path] = f.Size
+	}
+	for l := range man.Links {
+		if !cachedirAllows(l, false) {
+			return man, fmt.Errorf("%s is outside the compile caches", l)
+		}
+	}
+	for _, d := range man.Dirs {
+		if !cachedirAllows(d, true) {
+			return man, fmt.Errorf("%s is outside the compile caches", d)
+		}
+	}
+	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
+	seen := 0
+	err = filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error { //nolint:gosec // dir is a capture in the agent's own checkpoint directory
+		if errors.Is(err, fs.ErrNotExist) && p == tree {
+			return nil // nothing fetched yet: the files are counted below
+		}
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(tree, p)
+		rel = filepath.ToSlash(rel)
+		want, listed := sizes[rel]
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !listed || !fi.Mode().IsRegular() || fi.Size() != want {
+			return fmt.Errorf("%s: %d bytes of mode %v, not as the manifest lists it", rel, fi.Size(), fi.Mode())
+		}
+		seen++
+		return nil
+	})
+	if err == nil && seen != len(sizes) {
+		err = fmt.Errorf("%d of the %d files the manifest lists are in the capture", seen, len(sizes))
+	}
+	return man, err
+}
+
+// completeCachedirCapture checks capture dir (validCachedirCapture), and
 // makes the directories a fetch does not carry. Its links are the seed's
 // to make.
 func completeCachedirCapture(dir string) error {
-	man, err := readCachedirManifest(dir)
+	man, err := validCachedirCapture(dir)
 	if err != nil {
 		return err
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	for _, f := range man.Files {
-		p, err := joinWithinRoot(tree, f.Path)
-		if err != nil {
-			return err
-		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		if !fi.Mode().IsRegular() || fi.Size() != f.Size {
-			return fmt.Errorf("%s: %d bytes of mode %v, the capture has %d", f.Path, fi.Size(), fi.Mode(), f.Size)
-		}
-	}
 	for _, d := range man.Dirs {
 		p, err := joinWithinRoot(tree, d)
 		if err != nil {
@@ -1038,7 +1472,15 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		return
 	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		return
+		if completeCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)) == nil {
+			return
+		}
+		// Marked ready by an earlier agent, of a capture that may hold
+		// credentials: it goes, and the capture the record names now is
+		// fetched in its place.
+		log.Warn("CRIU fallback: withdrawing a capture this node holds from when the cachedir was HOME")
+		_ = os.Remove(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile))
+		_ = clearFiles(filepath.Join(c.a.config.CheckpointDir, id))
 	}
 	go func() {
 		start := time.Now()
@@ -1057,15 +1499,77 @@ func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
 		return err
 	}
 	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		// Not kept: a kept manifest would stop every later fetch.
+		_ = clearFiles(filepath.Join(a.config.CheckpointDir, id))
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	return a.markCachedirReady(id)
 }
 
-// cachedirCaptureComplete reports a cachedir capture whose manifest is in
-// place: written last on the capturing node, and on a fetching node
-// checked by fetchCachedirCapture before the capture is marked ready.
+// cachedirCaptureComplete reports a cachedir capture that is whole and
+// valid (validCachedirCapture): this node may serve it, and need not fetch
+// it again.
 func cachedirCaptureComplete(dir string) bool {
+	if !strings.HasPrefix(filepath.Base(dir), webhook.FallbackCapturePrefix) {
+		return false
+	}
+	_, err := validCachedirCapture(dir)
+	return err == nil
+}
+
+// cachedirServeSets holds, by capture directory, what cachedirServed
+// found in a valid capture, with the manifest it read: a peer fetches a
+// capture one file a request, and the check reads the whole capture. A
+// capture is rewritten with a new manifest (writeCachedirCapture).
+var cachedirServeSets sync.Map
+
+type cachedirServeSet struct {
+	manifest    inode
+	mtime       time.Time
+	files, dirs map[string]bool
+}
+
+// cachedirServed returns what of checkpoint id the peer API may serve,
+// by slash-separated path under the checkpoint and whether it is a
+// directory; nil for a cachedir capture the receiving side would refuse
+// (validCachedirCapture), which is not served at all. Of a valid one, it
+// is the manifest, the files it lists and the directories on the way to
+// them. cachedir is false for a checkpoint that is not a cachedir capture.
+// The set is kept by the manifest's identity; fresh judges the tree again
+// (a listed file removed without a new manifest is seen only so).
+func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, dir bool) bool, cachedir bool) {
+	if !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		return nil, false
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
 	fi, err := os.Stat(filepath.Join(dir, cachedirManifestFile))
-	return err == nil && fi.Size() > 0 && strings.HasPrefix(filepath.Base(dir), webhook.FallbackCapturePrefix)
+	if err != nil {
+		return nil, true
+	}
+	set, ok := cachedirServeSets.Load(dir)
+	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
+		man, err := validCachedirCapture(dir)
+		if err != nil {
+			cachedirServeSets.Delete(dir)
+			return nil, true
+		}
+		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
+		for _, f := range man.Files {
+			p := path.Join(webhook.FallbackCaptureTree, f.Path)
+			s.files[p] = true
+			for d := path.Dir(p); !s.dirs[d]; d = path.Dir(d) {
+				s.dirs[d] = true
+			}
+		}
+		cachedirServeSets.Store(dir, s)
+		set = s
+	}
+	files, dirs := set.(cachedirServeSet).files, set.(cachedirServeSet).dirs
+	return func(rel string, dir bool) bool {
+		rel = path.Clean(rel)
+		if dir {
+			return dirs[rel]
+		}
+		return files[rel]
+	}, true
 }

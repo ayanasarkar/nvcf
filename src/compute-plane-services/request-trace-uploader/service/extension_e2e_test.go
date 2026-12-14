@@ -84,6 +84,19 @@ func (s *spoolTask) Flush(context.Context) error {
 
 func (s *spoolTask) FlushInterval() time.Duration { return 5 * time.Millisecond }
 
+type publishingFinalTask struct {
+	spoolTask
+	spool *uploadertest.Spool
+}
+
+func (s *publishingFinalTask) FinalFlush(ctx context.Context) error {
+	if err := s.Flush(ctx); err != nil {
+		return err
+	}
+	s.spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("final-successor", 4)).Bytes())
+	return nil
+}
+
 func lastIndex(events []string, event string) int {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i] == event {
@@ -100,7 +113,7 @@ func lastIndex(events []string, event string) int {
 func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	spool, _ := spoolWith(t)
 	log := &eventLog{}
-	task := &spoolTask{log: log}
+	task := &publishingFinalTask{spoolTask: spoolTask{log: log}, spool: spool}
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
@@ -123,7 +136,7 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
 	}, map[string]string{
 		config.EnvScanInterval:   "1h",
-		config.EnvStatusInterval: "1h",
+		config.EnvStatusInterval: "1s",
 		config.EnvDrainTimeout:   "10s",
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -146,7 +159,8 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	}()
 	waitFor(t, "the post to reach the handler", func() bool { return log.count("post-start") == 1 })
 
-	// A segment closes after the last scan, so only the final intake reads it.
+	// The drain can take this segment while the handler finishes. The final
+	// flush closes another one, which must be prepared after that flush.
 	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("next-active", 3)).Bytes())
 	cancel()
 	time.AfterFunc(100*time.Millisecond, releaseHandler)
@@ -771,6 +785,46 @@ func (q *queueTask) Flush(ctx context.Context) error {
 
 func (q *queueTask) FlushInterval() time.Duration { return time.Hour }
 
+type delayedFinalTask struct{ queueTask }
+
+func (q *delayedFinalTask) FinalFlush(ctx context.Context) error {
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return q.Flush(ctx)
+	}
+}
+
+func TestDrainRetriesARecordPublishedByTheLateFinalFlush(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	task := &delayedFinalTask{queueTask: queueTask{dir: spool.Dir}}
+	fake := backendtest.NewFake()
+	fake.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse})
+	listener, _ := listen(t)
+	uploader := newUploader(t, spool, fake, service.Options{
+		Listener:  listener,
+		Extension: service.Extension{Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{
+		config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s",
+		config.EnvDrainTimeout: "1500ms", config.EnvDrainQuiet: "1250ms",
+	}, func(cfg *config.Config) { cfg.StatusInterval = 100 * time.Millisecond })
+	cancel, done := startRun(t, uploader)
+	waitFor(t, "the initial flush", func() bool { return task.flushes.Load() > 0 })
+	task.add(uploadertest.RequestEnd("late-final-flush", 1))
+	cancel()
+	waitRun(t, done, 5*time.Second)
+	if fake.SubmitCalls() != 2 || len(fake.Jobs()) != 1 || fake.Jobs()[0].StatusCalls == 0 {
+		t.Fatalf("late record: submits = %d, jobs = %v; want rejection, retry and confirmation", fake.SubmitCalls(), fake.Jobs())
+	}
+	paths, err := filepath.Glob(filepath.Join(spool.Dir, testSidePrefix+".*.jsonl.gz"))
+	if err != nil || len(paths) != 0 {
+		t.Fatalf("late side files remain: %v, error = %v", paths, err)
+	}
+}
+
 // A handler still running at shutdown leaves time for the final flush and
 // the drain: what it queued once cut off is written and submitted.
 func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
@@ -785,9 +839,10 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -795,7 +850,7 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 	uploader := newUploader(t, spool, exporter, service.Options{
 		Listener: health, ExtraListener: extra,
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s", config.EnvDrainTimeout: "4s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
@@ -838,9 +893,10 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -1004,9 +1060,10 @@ func TestAStuckPeriodicFlushLeavesTheFinalFlushItsTime(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -1075,9 +1132,10 @@ func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		})
 		fake := backendtest.NewFake()
 		fake.SetCapabilities(backend.Capabilities{
-			AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-			Exports:         true,
-			MaxBatchFiles:   16,
+			ConcurrentDestinations: true,
+			AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+			Exports:                true,
+			MaxBatchFiles:          16,
 		})
 		exporter := newCapture(t, fake)
 		health, base := listen(t)
@@ -1085,7 +1143,7 @@ func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		uploader := newUploader(t, spool, exporter, service.Options{
 			Listener: health, ExtraListener: extra,
 			Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
-		}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+		}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s", config.EnvDrainTimeout: "4s"})
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		exited := make(chan struct{})
@@ -1208,9 +1266,10 @@ func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
 			})
 			fake := backendtest.NewFake()
 			fake.SetCapabilities(backend.Capabilities{
-				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-				Exports:         true,
-				MaxBatchFiles:   16,
+				ConcurrentDestinations: true,
+				AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+				Exports:                true,
+				MaxBatchFiles:          16,
 			})
 			exporter := newCapture(t, fake)
 			health, base := listen(t)
@@ -1345,9 +1404,10 @@ func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
 			})
 			fake := backendtest.NewFake()
 			fake.SetCapabilities(backend.Capabilities{
-				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-				Exports:         true,
-				MaxBatchFiles:   16,
+				ConcurrentDestinations: true,
+				AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+				Exports:                true,
+				MaxBatchFiles:          16,
 			})
 			exporter := newCapture(t, fake)
 			health, base := listen(t)

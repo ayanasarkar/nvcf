@@ -89,6 +89,13 @@ go test -C tools/docs-version-sync ./...
 The generator must reject unclassified artifacts, unexpected EA-only entries,
 and `load_tester_supreme`.
 
+### Upgrade guides
+
+Write self-hosted upgrade guides in the format described in
+[`dev/upgrade-guide-format.md`](dev/upgrade-guide-format.md). Do not change
+a command block to fit the format. Regenerate the `Stages at a glance` table
+with `python3 tools/scripts/upgrade-guide-glance.py --update <guide>`.
+
 ### SVG Assets
 
 Documentation SVGs must work in both light and dark mode. Add SVG-local CSS with `color-scheme: light dark`, a `prefers-color-scheme: dark` media query, and shared variables for background, panel, muted panel, border, text, muted text, connector line, NVIDIA green, blue, red, and amber accents.

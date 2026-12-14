@@ -174,7 +174,7 @@ func (a *Agent) coldStartInPlace(ctx context.Context, pod *corev1.Pod, container
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("restart the placeholder container (pid %d): %w", pid, err)
 	}
-	if err := a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, "ColdStarted",
+	if err := a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, pod.UID, "ColdStarted",
 		"the restore failed; the workload started cold in place and its own readiness probe decides"); err != nil {
 		log.WithError(err).Warn("cold start: cannot set the pod's restored condition yet; the agent sets it on the pod's next event")
 	}

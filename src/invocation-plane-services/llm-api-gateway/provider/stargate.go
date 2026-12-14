@@ -490,14 +490,11 @@ func (p *StargateProvider) Proxy(
 	if request.Header != nil {
 		outbound.Header = request.Header.Clone()
 	}
+	// Handlers may clone every client header, and a client control value would
+	// override the gateway's estimate or routing, or make Stargate answer 400.
+	removeStargateControlHeaders(outbound.Header)
 	decisionRoute := isDecisionPath(request.Path)
 	if decisionRoute {
-		// Decision routes clone every client header. Stargate control headers
-		// are gateway-owned there: a client value would override the estimate
-		// or make Stargate answer with a bare 400.
-		for _, name := range stargateControlHeaders {
-			outbound.Header.Del(name)
-		}
 		// Ask for an uncompressed response so the gateway can read the
 		// reported usage, as Messages does.
 		outbound.Header.Set("Accept-Encoding", "identity")
@@ -547,18 +544,13 @@ func (p *StargateProvider) Proxy(
 		outbound.Header.Del(name)
 	}
 
+	// Stargate requires X-Input-Tokens on every route.
+	inputTokens, tokenEstimate := request.InputTokens, request.TokenEstimate
 	if decisionRoute {
-		// Stargate requires X-Input-Tokens, so send at least 1.
-		outbound.Header.Set(headerInputTokens, strconv.Itoa(max(1, request.InputTokens)))
-		outbound.Header.Set(headerTokenEstimate, strconv.Itoa(max(1, request.TokenEstimate)))
-	} else {
-		if request.InputTokens > 0 {
-			outbound.Header.Set(headerInputTokens, strconv.Itoa(request.InputTokens))
-		}
-		if request.TokenEstimate > 0 {
-			outbound.Header.Set(headerTokenEstimate, strconv.Itoa(request.TokenEstimate))
-		}
+		inputTokens, tokenEstimate = max(1, inputTokens), max(1, tokenEstimate)
 	}
+	outbound.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
+	outbound.Header.Set(headerTokenEstimate, strconv.Itoa(tokenEstimate))
 
 	start := time.Now()
 	resp, err := p.do(outbound)
@@ -581,9 +573,36 @@ func (p *StargateProvider) Proxy(
 var callerCredentialHeaders = []string{headerAuthorization, "X-Api-Key", "Proxy-Authorization", "Cookie"}
 
 // stargateControlHeaders are request headers Stargate reads to admit and
-// route a request.
+// route a request, outside its X-Stargate-* control namespace.
 var stargateControlHeaders = []string{
 	"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
+}
+
+const stargateControlHeaderPrefix = "X-Stargate-"
+
+// removeStargateControlHeaders deletes stargateControlHeaders and every
+// X-Stargate-* header, which Stargate treats as its own control metadata.
+// It matches in any letter case, because a key set directly in the map skips
+// canonical form.
+func removeStargateControlHeaders(header http.Header) {
+	for name := range header {
+		if isStargateControlHeader(name) {
+			delete(header, name)
+		}
+	}
+}
+
+func isStargateControlHeader(name string) bool {
+	if len(name) >= len(stargateControlHeaderPrefix) &&
+		strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+		return true
+	}
+	for _, control := range stargateControlHeaders {
+		if strings.EqualFold(name, control) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards
@@ -616,9 +635,9 @@ func outboundChatRequest(
 ) *models.ChatCompletionRequest {
 	outbound := *request.ChatRequest
 	outbound.Stream = ptr.To(stream)
-	if stream && !ptr.Deref(request.ChatRequest.Stream) {
-		// Complete uses upstream streaming internally, including when the client omitted stream.
-		// Request usage chunks so token finalization can use the aggregated response usage.
+	if stream {
+		// Token finalization and usage metrics need the usage chunk, which OpenAI streams send
+		// only on request. The chat stream handler hides it from a client that did not opt in.
 		streamOptions := models.ChatCompletionStreamOptions{}
 		if request.ChatRequest.StreamOptions != nil {
 			streamOptions = *request.ChatRequest.StreamOptions
@@ -662,7 +681,7 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 		}
 	}
 
-	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, request, stream)
+	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -683,16 +702,14 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 	return body, nil
 }
 
-// outboundStreamOptions keeps the client's stream_options object and only adds
-// include_usage when Complete forces upstream streaming.
+// outboundStreamOptions keeps the client's stream_options members and sets
+// include_usage for an upstream stream.
 func outboundStreamOptions(
 	client json.RawMessage,
 	outbound *models.ChatCompletionStreamOptions,
-	request *NormalizedRequest,
 	stream bool,
 ) (json.RawMessage, error) {
-	forcedUsage := stream && !ptr.Deref(request.ChatRequest.Stream) && outbound != nil
-	if !forcedUsage {
+	if !stream || outbound == nil {
 		return client, nil
 	}
 

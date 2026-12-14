@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Package prometheus provides Prometheus implementations for metrics.
 // Individual metrics are mapped to their Prometheus counterparts, and
 // (depending on the constructor used) may be automatically registered in the

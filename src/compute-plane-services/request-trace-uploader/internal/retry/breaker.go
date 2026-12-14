@@ -68,6 +68,17 @@ func (b *Breaker) TrippedAt(now time.Time) bool {
 	return b.tripped
 }
 
+// ResumeAt returns when a tripped breaker may resume, or zero when it is
+// closed. Reading a future resume time does not change the breaker's state.
+func (b *Breaker) ResumeAt() time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.tripped {
+		return time.Time{}
+	}
+	return b.trippedAt.Add(b.resume)
+}
+
 // Tripped is TrippedAt at the wall clock.
 func (b *Breaker) Tripped() bool { return b.TrippedAt(time.Now()) }
 
