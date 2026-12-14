@@ -10,6 +10,7 @@
   ],
   "baseBranches": ["main"],
   "enabledManagers": ["gomod"],
+  "recreateWhen": "always",
   "ignorePaths": [
     "**/vendor/**",
     "src/compute-plane-services/ess-agent/**",
@@ -24,6 +25,25 @@
       "commitMessagePrefix": "chore(deps):",
       "groupName": "go dependencies (non-major)",
       "matchUpdateTypes": ["minor", "patch", "digest"]
+    },
+    {
+      "description": "k8s.io/api, apimachinery, and client-go must move in lockstep or generated typed clients reference API groups the matching k8s.io/api version no longer has",
+      "matchManagers": ["gomod"],
+      "groupName": "k8s.io dependencies",
+      "matchPackageNames": [
+        "k8s.io/api",
+        "k8s.io/apimachinery",
+        "k8s.io/client-go"
+      ]
+    },
+    {
+      "description": "go.opentelemetry.io/collector split internal packages into their own modules partway through its release history; bumping only some collector-family deps produces an ambiguous import",
+      "matchManagers": ["gomod"],
+      "groupName": "OpenTelemetry Collector dependencies",
+      "matchPackageNames": [
+        "go.opentelemetry.io/collector",
+        "go.opentelemetry.io/collector/**"
+      ]
     }
   ]
 }
