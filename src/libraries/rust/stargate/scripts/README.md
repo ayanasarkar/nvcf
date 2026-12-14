@@ -177,8 +177,9 @@ environment variables.
 two Pylons, and two mock-dynamo backends on loopback for each tunnel protocol.
 It checks that streaming requests succeed through both tunnels, that quiet
 tunnels stay open, that Stargate closes the tunnel of a Pylon frozen with
-`SIGSTOP` within `--reverse-tunnel-max-idle-timeout-ms`, and that the Pylon
-reconnects after `SIGCONT`.
+`SIGSTOP` within `--reverse-tunnel-max-idle-timeout-ms`, removes that Pylon
+from routing, and counts the close in `stargate_reverse_tunnel_closes_total`,
+and that the Pylon reconnects after `SIGCONT`.
 
 ```bash
 scripts/e2e-reverse-tunnel-liveness.sh

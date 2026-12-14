@@ -20,6 +20,7 @@ use tracing::{error, warn};
 
 use crate::routing_state::RegistrationGeneration;
 
+use super::connection::ConnectionLossWatch;
 use super::direct::QuicHttpProxy;
 
 // A previously connected direct backend gets a short recovery window so a proxy
@@ -50,6 +51,7 @@ pub struct RegistrationTunnel {
     proxy: Arc<QuicHttpProxy>,
     registration: Arc<RegistrationGeneration>,
     state: RegistrationTunnelState,
+    reverse_loss: Option<ConnectionLossWatch>,
 }
 
 pub enum EnsureConnectedResult {
@@ -68,6 +70,7 @@ impl RegistrationTunnel {
             proxy,
             registration,
             state: RegistrationTunnelState::Direct(DirectConnectionState::Initial),
+            reverse_loss: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl RegistrationTunnel {
             registration.reverse_tunnel(),
             "reverse tunnel owner requires a reverse registration"
         );
+        let reverse_loss = Some(registration.tunnel_connections().watch_loss());
         Self {
             proxy,
             registration,
@@ -87,6 +91,20 @@ impl RegistrationTunnel {
                 connection: ReverseConnectionState::EndpointUnadvertised,
                 connect_timeout,
             },
+            reverse_loss,
+        }
+    }
+
+    pub fn has_healthy_connection(&self) -> bool {
+        self.proxy.has_healthy_connection(&self.registration)
+    }
+
+    /// Resolves while a reverse registration has no healthy tunnel; never for a
+    /// direct one. Cancel safe.
+    pub async fn reverse_connection_lost(&mut self) {
+        match &mut self.reverse_loss {
+            Some(reverse_loss) => reverse_loss.lost().await,
+            None => std::future::pending().await,
         }
     }
 

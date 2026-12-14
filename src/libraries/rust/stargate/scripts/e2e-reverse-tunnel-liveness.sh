@@ -32,8 +32,9 @@ backends on loopback, and checks the reverse tunnel QUIC liveness flags
      or reconnects, and both backends still serve. Stargate's own 1 s
      health probes still cross the tunnels.
   3. One Pylon is frozen with SIGSTOP, so its tunnel goes silent without a
-     close. Stargate must close that tunnel within the idle timeout plus
-     3 s, and the other backend keeps serving.
+     close. Within the idle timeout plus 3 s, Stargate must close that
+     tunnel, remove the Pylon from routing, and count one tunnel close in
+     stargate_reverse_tunnel_closes_total. The other backend keeps serving.
   4. The frozen Pylon resumes with SIGCONT, reconnects, and serves again.
 
 Before the cases, Stargate must refuse to start with a keep-alive interval
@@ -206,6 +207,16 @@ tunnel_closes() {
         grep -c "pylon-$1" || true
 }
 
+routing_removals() {
+    grep "reverse tunnel closed; removed from routing" "${run_dir}/stargate.log" |
+        grep -c "pylon-$1" || true
+}
+
+tunnel_close_count() {
+    curl -sf "http://127.0.0.1:${sg_metrics}/metrics" |
+        awk '$1 == "stargate_reverse_tunnel_closes_total" {print $2}'
+}
+
 # Sends one streaming chat completion to Stargate. Checks the status, that
 # the stream carries mock_tokens content chunks, a stop, matching usage, and
 # a final [DONE], then prints the Pylon that served it.
@@ -336,9 +347,12 @@ run_case() {
 
     # 3. A frozen Pylon's tunnel is closed within the idle timeout.
     # Count from here: a close and reconnect during after-quiet must not count.
-    local started=${SECONDS} elapsed closes_a closes_b
+    local started=${SECONDS} elapsed closes_a closes_b removals_b close_count
     closes_a=$(tunnel_closes a)
     closes_b=$(tunnel_closes b)
+    removals_b=$(routing_removals b)
+    close_count=$(tunnel_close_count)
+    [[ -n "${close_count}" ]] || fail "stargate does not export stargate_reverse_tunnel_closes_total"
     kill -STOP "${pylon_pids[1]}"
     until [[ "$(tunnel_closes b)" -gt "${closes_b}" ]]; do
         elapsed=$((SECONDS - started))
@@ -349,9 +363,18 @@ run_case() {
     elapsed=$((SECONDS - started))
     [[ "$(tunnel_closes a)" == "${closes_a}" ]] || fail "stargate closed pylon-a's healthy tunnel"
     echo "PASS: stargate closed the frozen pylon-b tunnel after about ${elapsed} s (limit ${detect_limit_seconds} s)"
+    until [[ "$(routing_removals b)" -gt "${removals_b}" ]]; do
+        elapsed=$((SECONDS - started))
+        [[ ${elapsed} -le ${detect_limit_seconds} ]] ||
+            fail "stargate kept the frozen pylon-b in routing for more than ${detect_limit_seconds} s"
+        sleep 0.1
+    done
+    [[ "$(tunnel_close_count)" == "$((close_count + 1))" ]] ||
+        fail "stargate_reverse_tunnel_closes_total should be $((close_count + 1)), got $(tunnel_close_count)"
+    echo "PASS: stargate removed pylon-b from routing and counted one tunnel close"
 
-    # The closed tunnel fails fast, and Stargate retries on pylon-a, so every
-    # request must be a complete stream from pylon-a.
+    # pylon-b is out of routing, so every request must be a complete stream
+    # from pylon-a.
     local index served results=() all_a=1
     for index in $(seq 1 6); do
         served=$(chat_request "frozen-${index}")

@@ -62,6 +62,14 @@ struct RegistrationSession {
     registration: RunningRegistration,
     tunnel: RegistrationTunnel,
     health_check: HealthCheckHandle,
+    /// The last applied update depended on the reverse tunnel being connected.
+    reverse_routed: bool,
+}
+
+enum SessionEvent {
+    Update(ReceivedRegistrationUpdate),
+    ReverseTunnelLost,
+    Stop,
 }
 
 enum ApplyUpdateOutcome {
@@ -220,16 +228,6 @@ impl<S> UpdateStream<'_, S>
 where
     S: Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
 {
-    /// The next update to apply, or `None` once Stargate shuts down.
-    async fn next_update(
-        &mut self,
-    ) -> Result<Option<ReceivedRegistrationUpdate>, RegistrationError> {
-        match self.pending.take() {
-            Some(pending) => Ok(Some(pending)),
-            None => self.read().await,
-        }
-    }
-
     /// Reads the next update and rejects one that changes the admitted
     /// identity.
     async fn read(&mut self) -> Result<Option<ReceivedRegistrationUpdate>, RegistrationError> {
@@ -401,6 +399,7 @@ impl RegistrationSession {
             registration,
             tunnel,
             health_check,
+            reverse_routed: false,
         })
     }
 
@@ -449,12 +448,27 @@ impl RegistrationSession {
             stop,
             pending: Some(first),
         };
-        while let Some(received) = updates.next_update().await? {
+        let mut last_applied: Option<ReceivedRegistrationUpdate> = None;
+        loop {
+            let received = match updates.pending.take() {
+                Some(pending) => pending,
+                None => match self.next_event(&mut updates).await? {
+                    SessionEvent::Update(received) => received,
+                    SessionEvent::ReverseTunnelLost => {
+                        if let Some(last) = &last_applied {
+                            self.remove_routes_after_tunnel_loss(last).await;
+                        }
+                        continue;
+                    }
+                    SessionEvent::Stop => return Ok(()),
+                },
+            };
             let ack = match self.apply_update(&received, &mut updates).await? {
                 ApplyUpdateOutcome::Ack(ack) => ack,
                 ApplyUpdateOutcome::Skip => continue,
                 ApplyUpdateOutcome::Shutdown => return Ok(()),
             };
+            last_applied = Some(received);
             let send = send_registration_response(responses, stop, Ok(ack));
             let Step::Done(sent) = updates.during(send, |_| false).await? else {
                 return Ok(());
@@ -467,7 +481,58 @@ impl RegistrationSession {
                 };
             }
         }
-        Ok(())
+    }
+
+    /// Waits, with no update pending, for the next update or a lost tunnel.
+    /// A tunnel loss is not checked while an update is being applied, so the
+    /// wait for its tunnel, probe or acknowledgement is not cancelled.
+    async fn next_event<S>(
+        &mut self,
+        updates: &mut UpdateStream<'_, S>,
+    ) -> Result<SessionEvent, RegistrationError>
+    where
+        S: Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
+    {
+        let stop = updates.stop;
+        // Shutdown wins, then a lost tunnel. The idle timeout counts from
+        // `idle_since`, which tunnel events do not move.
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Ok(SessionEvent::Stop),
+            _ = self.tunnel.reverse_connection_lost(), if self.reverse_routed => {
+                Ok(SessionEvent::ReverseTunnelLost)
+            }
+            read = updates.read() => Ok(match read? {
+                Some(received) => SessionEvent::Update(received),
+                None => SessionEvent::Stop,
+            }),
+        }
+    }
+
+    /// Removes a reverse instance whose tunnel closed; a reconnect and the
+    /// next update restore it.
+    async fn remove_routes_after_tunnel_loss(&mut self, received: &ReceivedRegistrationUpdate) {
+        if !self.reverse_routed || self.tunnel.has_healthy_connection() {
+            return;
+        }
+        self.state
+            .apply_received_registration_update(
+                &self.registration,
+                &received.update,
+                false,
+                None,
+                received.received_at,
+            )
+            .await;
+        self.reverse_routed = false;
+        let identity = self.registration.identity();
+        warn!(
+            inference_server_id = %identity.inference_server_id,
+            cluster_id = %identity.cluster_id,
+            routing_key = ?identity.routing_key,
+            model_ids = ?sorted_model_ids(&received.update),
+            "reverse tunnel closed; removed from routing"
+        );
     }
 
     /// Applies `received` to routing and returns the acknowledgement to send.
@@ -485,6 +550,9 @@ impl RegistrationSession {
             update,
             received_at,
         } = received;
+        // A pending update skips `next_event`, so remove before the wait for a
+        // reconnect, which can take the connect timeout.
+        self.remove_routes_after_tunnel_loss(received).await;
         let connection = match updates
             .during(self.tunnel.ensure_connected(), |_| false)
             .await?
@@ -542,6 +610,7 @@ impl RegistrationSession {
                 *received_at,
             )
             .await;
+        self.reverse_routed = identity.reverse_tunnel && reverse_connected;
 
         Ok(ApplyUpdateOutcome::Ack(build_registration_ack(
             &self.connection,

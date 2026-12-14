@@ -25,8 +25,9 @@ use crate::common::sse::{
 };
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_and_lb,
-    reverse_registration_config, start_dummy_backend, wait_for_inference_server_ids,
-    wait_for_routing, wait_for_unroutable, with_proxy_headers,
+    make_stargate_runtime_with_reverse_and_registration_idle_timeout, reverse_registration_config,
+    start_dummy_backend, wait_for_inference_server_ids, wait_for_routing, wait_for_unroutable,
+    wait_until, with_proxy_headers,
 };
 use axum::Router;
 use axum::extract::{Request, State};
@@ -34,14 +35,17 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::{get, post};
+use prometheus::{Encoder, TextEncoder};
 use pylon_lib::{
     InferenceServerRegistrationClient, InferenceServerRegistrationConfig, PylonRuntimeState,
     ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError, start_reverse_quic_tunnel,
 };
-use stargate::runtime::StargateHandle;
-use stargate_proto::pb::InferenceServerRegistration;
+use stargate::runtime::{StargateHandle, StargateRuntime};
 use stargate_proto::pb::InferenceServerStatus;
 use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
+use stargate_proto::pb::{
+    InferenceServerAck, InferenceServerModelRegistration, InferenceServerRegistration, ModelStats,
+};
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
 
@@ -63,12 +67,31 @@ impl ReverseStargate {
     async fn start_with_lb(id: &str, lb_config_path: Option<String>) -> Self {
         init_crypto();
         let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
-        let (grpc_addr, http_addr, runtime) = make_stargate_runtime_with_reverse_and_lb(
+        let runtime = make_stargate_runtime_with_reverse_and_lb(
             id,
             reverse_addr,
             Some(reverse_socket),
             lb_config_path,
         );
+        Self::run(reverse_addr, runtime).await
+    }
+
+    async fn start_with_registration_idle_timeout(id: &str, idle_timeout: Duration) -> Self {
+        init_crypto();
+        let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
+        let runtime = make_stargate_runtime_with_reverse_and_registration_idle_timeout(
+            id,
+            reverse_addr,
+            Some(reverse_socket),
+            idle_timeout,
+        );
+        Self::run(reverse_addr, runtime).await
+    }
+
+    async fn run(
+        reverse_addr: SocketAddr,
+        (grpc_addr, http_addr, runtime): (SocketAddr, SocketAddr, StargateRuntime),
+    ) -> Self {
         let handle = runtime.start().await.expect("stargate failed to start");
         Self {
             reverse_addr,
@@ -181,6 +204,7 @@ fn assert_backend_headers(response: &reqwest::Response, inference_server_id: &st
 async fn connect_reverse_tunnel(
     target: &str,
     inference_server_id: &str,
+    upstream_http_base_url: &str,
     retry_interval: Duration,
     failure_context: &str,
 ) -> ReverseQuicTunnelHandle {
@@ -190,7 +214,7 @@ async fn connect_reverse_tunnel(
         let mut config = ReverseQuicTunnelConfig::new(
             target.to_string(),
             inference_server_id.to_string(),
-            "http://127.0.0.1:9999".to_string(),
+            upstream_http_base_url.to_string(),
         );
         config.quic_insecure = true;
         match start_reverse_quic_tunnel(config).await {
@@ -544,6 +568,273 @@ async fn reverse_tunnel_reconnection_restores_routing() {
     stargate.shutdown().await;
 }
 
+/// A reverse instance whose registration stream and tunnel the test drives
+/// separately, so the tunnel can close while the registration stays open.
+struct SplitReverseInstance {
+    inference_server_id: String,
+    update: InferenceServerRegistration,
+    updates: flume::Sender<InferenceServerRegistration>,
+    acks: tonic::Streaming<InferenceServerAck>,
+    tunnel_target: String,
+    tunnel: Option<ReverseQuicTunnelHandle>,
+}
+
+impl SplitReverseInstance {
+    /// Registers without heartbeat metadata, so only an update or the
+    /// registration idle timeout can change routing from the stream side.
+    async fn connect(
+        stargate: &ReverseStargate,
+        inference_server_id: &str,
+        backend_addr: SocketAddr,
+        model: &str,
+    ) -> Self {
+        let channel = Channel::from_shared(format!("http://{}", stargate.grpc_addr))
+            .unwrap()
+            .connect()
+            .await
+            .expect("grpc connect failed");
+        let update = InferenceServerRegistration {
+            inference_server_id: inference_server_id.to_string(),
+            cluster_id: inference_server_id.to_string(),
+            inference_server_url: format!("http://{backend_addr}"),
+            models: [(
+                model.to_string(),
+                InferenceServerModelRegistration {
+                    stats: Some(ModelStats {
+                        last_mean_input_tps: 100.0,
+                        max_output_tps: 100.0,
+                        ..ModelStats::default()
+                    }),
+                    status: InferenceServerStatus::Active.into(),
+                },
+            )]
+            .into(),
+            reverse_tunnel: true,
+        };
+        let (updates, rx) = flume::bounded(8);
+        updates.send_async(update.clone()).await.unwrap();
+        let acks = StargateControlPlaneClient::new(channel)
+            .register_inference_server(rx.into_stream())
+            .await
+            .expect("registration rpc failed")
+            .into_inner();
+        let mut instance = Self {
+            inference_server_id: inference_server_id.to_string(),
+            update,
+            updates,
+            acks,
+            tunnel_target: format!("localhost:{}", stargate.reverse_addr.port()),
+            tunnel: None,
+        };
+        instance.next_ack().await;
+        instance.connect_tunnel().await;
+        instance
+    }
+
+    /// Connects the tunnel, then reports it the way Pylon does after a tunnel change.
+    async fn connect_tunnel(&mut self) {
+        self.tunnel = Some(
+            connect_reverse_tunnel(
+                &self.tunnel_target,
+                &self.inference_server_id,
+                &self.update.inference_server_url,
+                Duration::from_millis(50),
+                "split reverse instance tunnel failed",
+            )
+            .await,
+        );
+        self.queue_update().await;
+        self.next_ack().await;
+    }
+
+    async fn close_tunnel(&mut self) {
+        self.tunnel
+            .take()
+            .expect("tunnel must be connected before it closes")
+            .shutdown()
+            .await;
+    }
+
+    async fn queue_update(&self) {
+        self.updates.send_async(self.update.clone()).await.unwrap();
+    }
+
+    async fn next_ack(&mut self) {
+        tokio::time::timeout(ROUTING_TIMEOUT, self.acks.message())
+            .await
+            .expect("registration ack timed out")
+            .expect("registration ack stream failed")
+            .expect("registration ack stream ended");
+    }
+}
+
+fn gathered_metrics(handle: &StargateHandle) -> String {
+    let mut buffer = Vec::new();
+    TextEncoder::new()
+        .encode(&handle.metrics().registry().gather(), &mut buffer)
+        .expect("encode metrics");
+    String::from_utf8(buffer).expect("metrics must be utf8")
+}
+
+async fn wait_for_metric_line(
+    label: &str,
+    handle: &StargateHandle,
+    expected: &str,
+    timeout: Duration,
+) {
+    wait_until(
+        &format!("{label}: metrics containing {expected:?}"),
+        timeout,
+        Duration::from_millis(20),
+        || async {
+            let metrics = gathered_metrics(handle);
+            metrics
+                .lines()
+                .any(|line| line == expected)
+                .then_some(())
+                .ok_or(metrics)
+        },
+    )
+    .await;
+}
+
+fn active_count_line(model: &str, count: usize) -> String {
+    format!(r#"stargate_active_inference_servers{{model="{model}",routing_key=""}} {count}"#)
+}
+
+/// The instance must leave routing when its tunnel closes, even while its
+/// registration stream stays open, and come back when the tunnel reconnects.
+#[tokio::test]
+async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
+    // Removal must not wait for the next update or the registration idle timeout;
+    // without the removal at close, the route stays for the reverse connect
+    // timeout (10 s here) or longer.
+    const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
+    // (label, update queued right after the close)
+    for (label, update_at_close) in [("silent registration", false), ("update at close", true)] {
+        let model = "rt-close-model";
+        let mut lb_config = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        write!(lb_config, r#"{{"default": "round-robin", "models": {{}}}}"#)
+            .expect("failed to write config");
+        let stargate = ReverseStargate::start_with_lb(
+            "test-sg-rt-close",
+            Some(lb_config.path().to_str().unwrap().to_string()),
+        )
+        .await;
+        let mut kept =
+            stargate.register_backend("rt-close-kept", start_dummy_backend(model).await, model);
+        let mut closing = SplitReverseInstance::connect(
+            &stargate,
+            "rt-close-closing",
+            start_dummy_backend(model).await,
+            model,
+        )
+        .await;
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            &active_count_line(model, 2),
+            ROUTING_TIMEOUT,
+        )
+        .await;
+
+        closing.close_tunnel().await;
+        if update_at_close {
+            closing.queue_update().await;
+        }
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            &active_count_line(model, 1),
+            REMOVAL_TIMEOUT,
+        )
+        .await;
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            "stargate_reverse_tunnel_closes_total 1",
+            REMOVAL_TIMEOUT,
+        )
+        .await;
+        for request in 0..4 {
+            let response = stargate
+                .post_streaming_chat(model, &format!("req-rt-close-{request}"))
+                .await;
+            assert_eq!(response.status(), 200, "{label}: request {request}");
+            assert_eq!(
+                response.headers()["x-inference-server-id"],
+                "rt-close-kept",
+                "{label}: request {request} must avoid the closed instance"
+            );
+        }
+        // A request that picked the closed instance would also end as 200 after a failover.
+        let metrics = gathered_metrics(&stargate.handle);
+        assert!(
+            !metrics.contains(r#"reason="connect_failover""#),
+            "{label}: no request may try the closed instance:\n{metrics}"
+        );
+
+        closing.connect_tunnel().await;
+        let seen = wait_for_inference_server_ids(
+            stargate.http_addr,
+            model,
+            "req-rt-close-restored",
+            2,
+            ROUTING_TIMEOUT,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            seen.contains("rt-close-closing"),
+            "{label}: the reconnected instance must serve again, saw: {seen:?}"
+        );
+
+        closing.close_tunnel().await;
+        drop(closing);
+        kept.stop();
+        stargate.shutdown().await;
+    }
+}
+
+/// A tunnel close must not restart the registration idle timeout.
+#[tokio::test]
+async fn reverse_tunnel_close_keeps_registration_idle_deadline() {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+    let stargate = ReverseStargate::start_with_registration_idle_timeout(
+        "test-sg-rt-close-idle",
+        IDLE_TIMEOUT,
+    )
+    .await;
+    let model = "rt-close-idle-model";
+    let mut instance = SplitReverseInstance::connect(
+        &stargate,
+        "rt-close-idle",
+        start_dummy_backend(model).await,
+        model,
+    )
+    .await;
+    // The idle deadline runs from the receipt of the last update, just before its ack.
+    let last_ack = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    instance.close_tunnel().await;
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), instance.acks.message())
+        .await
+        .expect("registration must end by its idle timeout");
+    let elapsed = last_ack.elapsed();
+    assert!(
+        !matches!(ended, Ok(Some(_))),
+        "a silent registration must not be acknowledged again: {ended:?}"
+    );
+    assert!(
+        elapsed >= IDLE_TIMEOUT - Duration::from_millis(500)
+            && elapsed < IDLE_TIMEOUT + Duration::from_secs(1),
+        "registration ended {elapsed:?} after its last update; idle timeout is {IDLE_TIMEOUT:?}"
+    );
+    drop(instance);
+    stargate.shutdown().await;
+}
+
 #[tokio::test]
 async fn reverse_tunnel_unregistered_id_rejected() {
     let stargate = ReverseStargate::start("test-sg-rt-unreg").await;
@@ -741,6 +1032,7 @@ async fn dropped_handle_does_not_block_reconnection() {
     let handle1 = connect_reverse_tunnel(
         &target,
         "drop-leak-inst",
+        "http://127.0.0.1:9999",
         Duration::from_millis(50),
         "first reverse tunnel failed",
     )
@@ -750,6 +1042,7 @@ async fn dropped_handle_does_not_block_reconnection() {
     let handle2 = connect_reverse_tunnel(
         &target,
         "drop-leak-inst",
+        "http://127.0.0.1:9999",
         Duration::from_millis(100),
         "second reverse tunnel should succeed after first handle was dropped",
     )

@@ -866,6 +866,19 @@ pub fn make_stargate_runtime_with_reverse_and_lb(
     build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
 }
 
+pub fn make_stargate_runtime_with_reverse_and_registration_idle_timeout(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: Option<std::net::UdpSocket>,
+    idle_timeout: Duration,
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.registration_update_idle_timeout = idle_timeout;
+    config.registration_update_max_idle_timeout = idle_timeout;
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
 pub fn make_stargate_runtime_with_reverse_and_auth(
     id: &str,
     reverse_addr: SocketAddr,

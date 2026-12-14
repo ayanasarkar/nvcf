@@ -456,6 +456,29 @@ async fn stream_error_during_reverse_tunnel_wait_removes_routes_at_once() {
     assert_identity_released(&state, &identity).await;
 }
 
+/// A pending update skips `next_event`, so a reverse instance whose tunnel
+/// closed must leave routing before that update's wait for a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_update_after_tunnel_loss_removes_routes_before_reconnect_wait() {
+    let state = Arc::new(StargateState::default());
+    let identity = reverse_identity("reverse-lost");
+    let update = registration(&identity, &[("model-reverse-lost", Active, 0)]);
+    let mut session =
+        start_routed_session(&state, &update, connection(Some(Duration::from_secs(30)))).await;
+    // The routes depended on a tunnel that has since closed.
+    session.reverse_routed = true;
+    assert!(matches!(
+        session.tunnel.ensure_connected().await,
+        EnsureConnectedResult::ReverseDisconnected
+    ));
+
+    let _stream = RegistrationStream::run(session, update, None);
+    assert!(
+        removed_within(&state, &target("model-reverse-lost"), PROMPT).await,
+        "routes should go before the update waits up to 30 s for the tunnel"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn updates_during_slow_health_probe_apply_latest_with_its_receipt_time() {
     let mut server = GatedHealthServer::start().await;

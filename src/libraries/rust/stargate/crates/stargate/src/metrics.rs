@@ -108,6 +108,7 @@ define_stargate_metrics! {
         admission_rejections_total("admission_rejections_total", "Total number of requests rejected by local admission control", ["routing_key", "model", "reason"]);
         quic_connection_evictions_total("quic_connection_evictions_total", "Total number of QUIC connection pool evictions", ["inference_server_id", "reason"]);
         quic_hot_path_reconnect_total("quic_hot_path_reconnect_total", "Total number of direct QUIC reconnects attempted on the proxy hot path", ["inference_server_id", "result"]);
+        reverse_tunnel_closes_total("reverse_tunnel_closes_total", "Total number of installed reverse tunnels that closed by peer close or timeout while their registration held them", []);
         tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         routing_expressions_total("routing_expressions_total", "Accepted routing expressions by algorithm and cache result", ["algorithm", "cache"]);
     }
@@ -152,6 +153,7 @@ impl StargateMetrics {
         let metrics = Arc::new(Self::register(prefix)?);
         metrics.requests_total(None, "", "", "404").inc_by(0);
         metrics.proxy_ambiguous_delivery_total().inc_by(0);
+        metrics.reverse_tunnel_closes_total().inc_by(0);
         for outcome in stargate_tls::TlsReloadOutcome::ALL {
             metrics
                 .tls_reloads_total
@@ -215,6 +217,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, admission_rejections_total(routing_key: Option<&str>, model: &str, reason: &str) => [routing_key.unwrap_or(""), model, reason];
         GenericCounter<AtomicU64>, quic_connection_evictions_total(inference_server_id: &str, reason: &str) => [inference_server_id, reason];
         GenericCounter<AtomicU64>, quic_hot_path_reconnect_total(inference_server_id: &str, result: &str) => [inference_server_id, result];
+        GenericCounter<AtomicU64>, reverse_tunnel_closes_total() => [];
         GenericCounter<AtomicU64>, tls_reloads_total(outcome: stargate_tls::TlsReloadOutcome) => [stargate_tls::SERVER_IDENTITY_MATERIAL, outcome.as_str()];
         GenericCounter<AtomicU64>, routing_expressions_total(algorithm: &str, cache: &str) => [algorithm, cache];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
@@ -376,6 +379,7 @@ mod tests {
         let metrics = StargateMetrics::new().expect("metrics should initialize");
         let initial = metrics.gather_text().expect("metrics should encode");
         assert!(initial.contains("stargate_proxy_ambiguous_delivery_total 0\n"));
+        assert!(initial.contains("stargate_reverse_tunnel_closes_total 0\n"));
 
         metrics
             .requests_total(None, "model-a", "server-a", "200")

@@ -53,6 +53,26 @@ pub(super) struct ReverseConnectionInstall {
     registration: Arc<RegistrationGeneration>,
 }
 
+/// Follows one registration's tunnel state from its registration session.
+pub(super) struct ConnectionLossWatch {
+    state: watch::Receiver<ConnectionState>,
+}
+
+impl ConnectionLossWatch {
+    /// Resolves while no healthy tunnel is installed. Cancel safe.
+    pub(super) async fn lost(&mut self) {
+        loop {
+            if !self.state.borrow_and_update().is_healthy() {
+                return;
+            }
+            if self.state.changed().await.is_err() {
+                // The sender outlives every session; never spin if it does not.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 impl TunnelConnection {
     pub(super) fn is_healthy(&self) -> bool {
         match self {
@@ -102,6 +122,12 @@ impl RegistrationConnections {
 
     pub(super) fn has_healthy_connection(&self) -> bool {
         self.connection_set().is_some_and(|set| set.is_healthy())
+    }
+
+    pub(super) fn watch_loss(&self) -> ConnectionLossWatch {
+        ConnectionLossWatch {
+            state: self.state.subscribe(),
+        }
     }
 
     pub(super) fn needs_replenishment(&self) -> bool {
